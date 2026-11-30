@@ -19,7 +19,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 import pytest
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
 from PySide6.QtGui import QImage, QKeyEvent, QMouseEvent
-from PySide6.QtWidgets import QApplication, QComboBox
+from PySide6.QtWidgets import QApplication, QComboBox, QMessageBox
 
 from core.bootstrap import DependencyManager
 from core.voice.voice_pipeline import PipelineState
@@ -33,7 +33,7 @@ from gui.dock_manager import (
     compute_flat_edges,
     should_invert_input_order,
 )
-from gui.settings_dialog import SettingsDialog
+from gui.settings_dialog import SettingsDialog, offer_piper_voice_upgrade
 from gui.spotlight_bar import SpotlightBar
 from gui.theme_manager import DARK_TOKENS, LIGHT_TOKENS, BackdropType, ThemeManager, ThemeMode
 
@@ -77,6 +77,90 @@ def _select_combo_by_data(combo: QComboBox, value: str) -> None:
     idx = combo.findData(value)
     assert idx >= 0, f"Значение {value!r} не найдено в QComboBox"
     combo.setCurrentIndex(idx)
+
+
+def test_stream_batches_plain_text_and_finalizes_markdown(qapp: QApplication) -> None:
+    drawer = ChatDrawer()
+    card = drawer.add_message("assistant", "", "running")
+    redraws: list[str] = []
+    card.content_resized.connect(lambda: redraws.append(card.get_text()))
+
+    card.append_stream_text("**Первая")
+    card.append_stream_text(" строка**")
+    assert redraws == []
+    assert card._stream_timer.isActive()
+    assert card._stream_timer.interval() == 40
+    card._stream_timer.timeout.emit()
+    assert redraws == ["**Первая строка**"]
+    stream_view = card._stream_view
+    assert stream_view is not None
+    assert stream_view.toPlainText() == "**Первая строка**"
+
+    card.append_stream_text("\nВторая строка")
+    card.set_status("done")
+    assert card._stream_view is None
+    assert card.get_text() == "**Первая строка**\nВторая строка"
+    assert card._text_label.text() == render_markdown_to_html(card.get_text())
+    card.append_stream_text("Запоздалый текст")
+    assert card.get_text().endswith("Вторая строка")
+
+
+def test_task_progress_keeps_stop_and_history_visible(docked_bar: SpotlightBar) -> None:
+    aborted: list[bool] = []
+    docked_bar.abort_requested.connect(lambda: aborted.append(True))
+
+    with patch("gui.chat_drawer.animations_enabled", return_value=False):
+        docked_bar.set_task_progress(True, 1, 12, "Читаю статус", goal="Проверить драйвер")
+    assert docked_bar.chat_drawer.is_expanded()
+    assert docked_bar.display_mode == DisplayMode.FULL_DECK
+    assert docked_bar.agent_mini_bar.isVisibleTo(docked_bar)
+    assert docked_bar.search_input.isVisibleTo(docked_bar)
+    assert docked_bar.agent_mini_bar.step_text() == "Читаю статус"
+
+    docked_bar.agent_mini_bar.abort_button.click()
+    assert aborted == [True]
+    docked_bar.set_task_progress(False)
+    assert docked_bar.chat_drawer.is_expanded()
+    assert not docked_bar.agent_mini_bar.isVisibleTo(docked_bar)
+
+
+def test_reduced_motion_drawer_and_status_indicator(docked_bar: SpotlightBar) -> None:
+    with (
+        patch("gui.chat_drawer.animations_enabled", return_value=False),
+        patch("gui.spotlight_bar.animations_enabled", return_value=False),
+    ):
+        docked_bar.show_bar()
+        docked_bar.toggle_chat_drawer(True)
+        docked_bar.set_pipeline_state("PROCESSING")
+
+    assert docked_bar.chat_drawer.maximumHeight() == ChatDrawer.DEFAULT_TARGET_HEIGHT
+    assert not docked_bar.sponge_pore.is_animating()
+
+
+@pytest.mark.parametrize("accept", [True, False])
+def test_existing_voice_profile_offers_piper_once(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, accept: bool
+) -> None:
+    """Выбор сохраняется однократно вместе с остальными настройками профиля."""
+    settings = tmp_path / "settings.json"
+    settings.write_text(
+        json.dumps({"models": {"tts": {"engine": "qwen3-tts"}}, "ui": {"theme": "dark"}}),
+        encoding="utf-8",
+    )
+    dialogs: list[str] = []
+    monkeypatch.setattr(QMessageBox, "exec", lambda dialog: dialogs.append(dialog.text()))
+    monkeypatch.setattr(
+        QMessageBox, "clickedButton", lambda dialog: dialog.defaultButton() if accept else None
+    )
+
+    offer_piper_voice_upgrade(settings_path=settings)
+    offer_piper_voice_upgrade(settings_path=settings)
+
+    saved = json.loads(settings.read_text(encoding="utf-8"))
+    assert saved["models"]["tts"]["engine"] == ("piper" if accept else "qwen3-tts")
+    assert saved["models"]["tts"]["piper_upgrade_offered"] is True
+    assert saved["ui"] == {"theme": "dark"}
+    assert len(dialogs) == 1
 
 
 class TestSpotlightDockingAndMultiMonitor:
@@ -416,7 +500,8 @@ class TestSettingsDialogV2Persistence:
             assert dlg.theme_combo.currentData() == "system"
             assert dlg.backdrop_combo.currentData() == "acrylic"
             assert dlg.stt_engine_combo.currentData() == "gigaam-v3"
-            assert dlg.tts_engine_combo.currentData() == "qwen3-tts"
+            assert dlg.tts_engine_combo.currentData() == "piper"
+            assert not dlg.jev_routing_cb.isChecked()
 
             # Изменяем все новые параметры
             _select_combo_by_data(dlg.dock_position_combo, "bottom_right")
@@ -424,7 +509,8 @@ class TestSettingsDialogV2Persistence:
             _select_combo_by_data(dlg.theme_combo, "light")
             _select_combo_by_data(dlg.backdrop_combo, "mica")
             _select_combo_by_data(dlg.stt_engine_combo, "faster-whisper")
-            _select_combo_by_data(dlg.tts_engine_combo, "piper")
+            _select_combo_by_data(dlg.tts_engine_combo, "qwen3-tts")
+            dlg.jev_routing_cb.setChecked(True)
 
             saved = dlg.save_settings()
             assert saved["extra_section"] == {"keep": True}
@@ -435,7 +521,9 @@ class TestSettingsDialogV2Persistence:
                 "backdrop": "mica",
             }
             assert saved["models"]["stt"]["engine"] == "faster-whisper"
-            assert saved["models"]["tts"]["engine"] == "piper"
+            assert saved["models"]["tts"]["engine"] == "qwen3-tts"
+            assert saved["models"]["tts"]["piper_upgrade_offered"] is True
+            assert saved["models"]["llm"]["jev_routing"] is True
         finally:
             dlg.close()
 
@@ -451,7 +539,8 @@ class TestSettingsDialogV2Persistence:
             assert reloaded.theme_combo.currentData() == "light"
             assert reloaded.backdrop_combo.currentData() == "mica"
             assert reloaded.stt_engine_combo.currentData() == "faster-whisper"
-            assert reloaded.tts_engine_combo.currentData() == "piper"
+            assert reloaded.tts_engine_combo.currentData() == "qwen3-tts"
+            assert reloaded.jev_routing_cb.isChecked()
             assert LIGHT_TOKENS.background in reloaded.styleSheet()
         finally:
             reloaded.close()

@@ -248,7 +248,7 @@ class UIAutomationManager:
 
         Args:
             title_pattern: Искомый заголовок окна. Пустая строка возвращает активное окно.
-            fuzzy: Использовать нечеткое сопоставление заголовков.
+            fuzzy: Разрешить частичное и нечёткое совпадение заголовков.
 
         Returns:
             Объект окна или None при отсутствии совпадений.
@@ -275,6 +275,9 @@ class UIAutomationManager:
                 if pattern_lower == name_lower:
                     return win
 
+                if not fuzzy:
+                    continue
+
                 if pattern_lower in name_lower and best_score < 90.0:
                     best_window = win
                     best_score = 90.0
@@ -289,7 +292,7 @@ class UIAutomationManager:
             if best_window is not None:
                 return best_window
 
-            return self._search_window_control_fallback(pattern)
+            return self._search_window_control_fallback(pattern) if fuzzy else None
 
     def _find_target_element(
         self,
@@ -297,6 +300,8 @@ class UIAutomationManager:
         element_name: str,
         control_type: str | int | None = None,
         max_depth: int = 12,
+        *,
+        exact: bool = False,
     ) -> Any | None:
         """Поиск элемента в дереве окна по имени и типу контрола."""
         target_name = element_name.strip().lower()
@@ -325,6 +330,8 @@ class UIAutomationManager:
                 if name == target_name or aid == target_name:
                     return child
 
+                if exact:
+                    continue
                 if target_name in name and best_score < 90.0:
                     best_candidate = child
                     best_score = 90.0
@@ -361,8 +368,10 @@ class UIAutomationManager:
                 logger.debug("TogglePattern завершился ошибкой: %s, пробуем Click", exc)
 
         if hasattr(ctrl, "Click"):
+            self.monitor.check_abort()
             try:
-                ctrl.Click()
+                with self.monitor.suppress_mouse_shake():
+                    ctrl.Click()
                 return True
             except Exception as exc:
                 logger.debug("Click() завершился ошибкой: %s", exc)
@@ -398,7 +407,7 @@ class UIAutomationManager:
             safe.check()
 
             window = (
-                self.find_window(window_title)
+                self.find_window(window_title, fuzzy=False)
                 if window_title is not None
                 else self._get_active_or_root_window()
             )
@@ -413,6 +422,40 @@ class UIAutomationManager:
 
             safe.check()
             return self._execute_click_or_invoke(ctrl)
+
+    def click_exact_element(self, hwnd: int, element_name: str) -> bool:
+        """Нажимает элемент с точным именем в заданном окне."""
+        self.monitor.check_abort()
+        try:
+            window = self._auto.ControlFromHandle(hwnd)
+        except Exception as exc:
+            logger.debug("Не удалось получить окно UIA по HWND: %s", exc)
+            return False
+        if window is None:
+            return False
+        ctrl = self._find_target_element(window, element_name, exact=True)
+        if ctrl is None:
+            return False
+        self.monitor.check_abort()
+        return self._execute_click_or_invoke(ctrl)
+
+    def read_element_value(self, element_name: str, window_title: str | None = None) -> str | None:
+        """Читает ValuePattern точного элемента, если окно предоставляет значение."""
+        self.monitor.check_abort()
+        window = (
+            self.find_window(window_title, fuzzy=False)
+            if window_title
+            else self._get_active_or_root_window()
+        )
+        if window is None:
+            return None
+        ctrl = self._find_target_element(window, element_name, control_type="edit", exact=True)
+        if ctrl is None:
+            return None
+        val_id = getattr(self._auto.PatternId, "ValuePattern", 10002)
+        pattern = self._get_pattern(ctrl, val_id)
+        value = getattr(pattern, "Value", None)
+        return value if isinstance(value, str) else None
 
     def type_into_element(
         self,
@@ -436,7 +479,7 @@ class UIAutomationManager:
             safe.check()
 
             window = (
-                self.find_window(window_title)
+                self.find_window(window_title, fuzzy=False)
                 if window_title is not None
                 else self._get_active_or_root_window()
             )
@@ -444,9 +487,7 @@ class UIAutomationManager:
                 logger.warning("Окно не найдено для ввода текста в '%s'", element_name)
                 return False
 
-            ctrl = self._find_target_element(window, element_name, control_type="edit")
-            if ctrl is None:
-                ctrl = self._find_target_element(window, element_name, control_type=None)
+            ctrl = self._find_target_element(window, element_name, control_type="edit", exact=True)
             if ctrl is None:
                 logger.warning("Поле ввода '%s' не найдено", element_name)
                 return False
@@ -502,7 +543,7 @@ class UIAutomationManager:
             safe.check()
 
             window = (
-                self.find_window(window_title)
+                self.find_window(window_title, fuzzy=False)
                 if window_title is not None
                 else self._get_active_or_root_window()
             )
@@ -702,6 +743,8 @@ class UIAutomationManager:
         max_depth: int = 6,
         monitor: MonitorInfo | None = None,
         interactive_only: bool | None = None,
+        *,
+        hwnd: int | None = None,
     ) -> list[dict[str, Any]]:
         """Инспекция и сбор списка интерактивных элементов в окне приложения.
 
@@ -718,11 +761,18 @@ class UIAutomationManager:
         with safe_execution(self.monitor) as safe:
             safe.check()
 
-            window = (
-                self.find_window(window_title)
-                if window_title is not None
-                else self._get_active_or_root_window()
-            )
+            if hwnd is not None:
+                try:
+                    window = self._auto.ControlFromHandle(hwnd)
+                except Exception as exc:
+                    logger.debug("Не удалось получить окно UIA по HWND: %s", exc)
+                    return []
+            else:
+                window = (
+                    self.find_window(window_title)
+                    if window_title is not None
+                    else self._get_active_or_root_window()
+                )
             if window is None:
                 return []
 

@@ -14,12 +14,14 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import subprocess
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 import requests
@@ -198,6 +200,8 @@ class LlamaServerManager:
         self._tts_process: Any | None = None
         self._lock = threading.Lock()
         self._dep_manager = DependencyManager(models_dir=self.models_dir, bin_dir=self.bin_dir)
+        self._model_log: Any | None = None
+        self._model_binary: Path | None = None
 
     def _read_llm_settings(self) -> tuple[bool, int, int]:
         """Считывает параметры (autostart, n_gpu_layers, context_window) из settings.json."""
@@ -375,6 +379,8 @@ class LlamaServerManager:
             self.host,
             "--ctx-size",
             str(ctx_size),
+            "--parallel",
+            "1",
             "-fa",
             "on",
             "-ctk",
@@ -419,18 +425,83 @@ class LlamaServerManager:
             cmd.extend(["--mmproj", str(mmproj)])
         return cmd
 
-    def _spawn_background(self, binary: Path, cmd: list[str]) -> Any:
+    def _spawn_background(self, binary: Path, cmd: list[str], output: Any = None) -> Any:
         """Запускает дочерний процесс без окна консоли."""
         kwargs: dict[str, Any] = {
             "cwd": str(binary.parent),
-            "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL if output is None else output,
+            "stderr": subprocess.DEVNULL if output is None else subprocess.STDOUT,
         }
         if os.name == "nt":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         return self._popen_factory(cmd, **kwargs)
 
-    def start_tts(self, force: bool = False) -> bool:
+    def model_backends(self) -> list[tuple[str, Path]]:
+        """Возвращает изолированные движки и совместимую прежнюю установку."""
+        return self._dep_manager.find_llama_backends()
+
+    def start_model(
+        self, binary: Path, cancelled: Callable[[], bool], *, force: bool = False
+    ) -> bool:
+        """Загружает выбранный движок на порту приложения с возможностью отмены."""
+        return self._start_vlm(
+            force=force, binary_override=binary, capture_log=True, cancelled=cancelled
+        ) and (self._wait_for_vlm_ready(cancelled))
+
+    def gpu_layers_loaded(self) -> int | None:
+        """Считывает число слоёв, фактически размещённых на GPU по журналу движка."""
+        data = self._startup_log()
+        matches = re.findall(rb"offloaded\s+(\d+)/\d+\s+layers to GPU", data, re.I)
+        return int(matches[-1]) if matches else None
+
+    def engine_version(self) -> str:
+        """Возвращает версию запущенной сборки llama.cpp."""
+        data = self._startup_log()
+        match = re.search(rb"(?:^|\s)(?:version|build): ([^\r\n]+)", data, flags=re.I)
+        if match is not None:
+            return match.group(1).decode("utf-8", errors="replace")
+        with self._lock:
+            binary = self._model_binary
+        if binary is None:
+            return ""
+        try:
+            result = subprocess.run(
+                [str(binary), "--version"],
+                cwd=binary.parent,
+                capture_output=True,
+                timeout=3,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        combined = (result.stdout + result.stderr).decode("utf-8", errors="replace").splitlines()
+        return next(
+            (
+                line.removeprefix("version: ").strip()
+                for line in combined
+                if line.startswith("version: ")
+            ),
+            "",
+        )
+
+    def _startup_log(self) -> bytes:
+        with self._lock:
+            if self._model_log is None:
+                return b""
+            path = Path(self._model_log.name)
+            try:
+                with path.open("rb") as log:
+                    return log.read(256 * 1024)
+            except OSError:
+                return b""
+
+    def vram_used_mb(self) -> int | None:
+        """Возвращает занятую память устройства в МиБ."""
+        status = self._vram_guard.query_vram()
+        return round(status.total_mb - status.free_mb) if status.gpu_available else None
+
+    def start_tts(self, force: bool = False, cancelled: Callable[[], bool] = lambda: False) -> bool:
         """Запускает сервис Qwen3-TTS (:8081) при наличии моделей и достаточной VRAM."""
         with self._lock:
             if self._tts_process is not None and self._tts_process.poll() is None:
@@ -450,7 +521,9 @@ class LlamaServerManager:
             logger.debug("Qwen3-TTS отключен в settings.json — используется Piper.")
             return False
 
-        binary = self.find_binary()
+        with self._lock:
+            active_binary = self._model_binary
+        binary = active_binary or self.find_binary()
         tts_model, tts_mmproj = self.find_tts_model_paths()
         if binary is None or tts_model is None:
             logger.debug("Веса Qwen3-TTS не найдены — используется резервный Piper TTS.")
@@ -470,6 +543,8 @@ class LlamaServerManager:
         )
 
         with self._lock:
+            if cancelled() or (active_binary is not None and active_binary != self._model_binary):
+                return False
             if self._tts_process is not None and self._tts_process.poll() is None:
                 return True
             try:
@@ -481,7 +556,7 @@ class LlamaServerManager:
                 self._tts_process = None
                 return False
 
-    def _wait_for_vlm_ready(self) -> bool:
+    def _wait_for_vlm_ready(self, cancelled: Callable[[], bool] = lambda: False) -> bool:
         """Ожидает готовности VLM (:8080 /health == 200) перед проверкой VRAM для TTS."""
         if self.is_server_healthy():
             return True
@@ -491,7 +566,7 @@ class LlamaServerManager:
             return True
 
         deadline = time.monotonic() + self._vlm_ready_timeout
-        while True:
+        while not cancelled():
             with self._lock:
                 proc = self._process
             if proc is not None and proc.poll() is not None:
@@ -506,7 +581,7 @@ class LlamaServerManager:
                 break
             time.sleep(min(self._vlm_poll_interval, remaining))
 
-        return self.is_server_healthy()
+        return not cancelled() and self.is_server_healthy()
 
     def start(self, force: bool = False) -> bool:
         """Запускает VLM (:8080) и после его готовности оценивает VRAM для Qwen3-TTS (:8081)."""
@@ -528,7 +603,13 @@ class LlamaServerManager:
             self.start_tts(force=force)
         return True
 
-    def _start_vlm(self, force: bool = False) -> bool:
+    def _start_vlm(
+        self,
+        force: bool = False,
+        binary_override: Path | None = None,
+        capture_log: bool = False,
+        cancelled: Callable[[], bool] = lambda: False,
+    ) -> bool:
         """Запускает основной VLM-сервер (:8080)."""
         with self._lock:
             if self._process is not None and self._process.poll() is None:
@@ -543,7 +624,7 @@ class LlamaServerManager:
             logger.debug("Автозапуск llama-server отключен в settings.json.")
             return False
 
-        binary = self.find_binary()
+        binary = binary_override or self.find_binary()
         model, mmproj = self.find_model_paths()
         if binary is None or model is None:
             logger.debug("llama-server.exe или веса Qwen3.5-4B не найдены — автозапуск пропущен.")
@@ -551,13 +632,21 @@ class LlamaServerManager:
 
         cmd = self.build_command(binary, model, mmproj, n_gpu_layers, ctx_size)
         with self._lock:
+            if cancelled():
+                return False
             if self._process is not None and self._process.poll() is None:
                 return True
+            output = NamedTemporaryFile(mode="w+b", delete=False) if capture_log else None
             try:
-                self._process = self._spawn_background(binary, cmd)
+                self._process = self._spawn_background(binary, cmd, output)
+                self._model_binary = binary
+                self._model_log = output
                 logger.info("Автоматически запущен фоновый llama-server VLM: %s", binary.name)
                 return True
             except Exception as exc:
+                if output is not None:
+                    output.close()
+                    Path(output.name).unlink(missing_ok=True)
                 logger.warning("Не удалось запустить фоновый llama-server VLM: %s", exc)
                 self._process = None
                 return False
@@ -592,6 +681,12 @@ class LlamaServerManager:
             tts_proc = self._tts_process
             self._process = None
             self._tts_process = None
+            model_log = self._model_log
+            self._model_log = None
+            self._model_binary = None
 
         self._terminate_process(tts_proc, "TTS")
         self._terminate_process(vlm_proc, "VLM")
+        if model_log is not None:
+            model_log.close()
+            Path(model_log.name).unlink(missing_ok=True)

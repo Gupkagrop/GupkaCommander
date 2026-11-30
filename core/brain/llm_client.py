@@ -13,11 +13,12 @@ import json
 import logging
 import os
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import requests
 
+from core.brain.local_http import check_request, is_loopback_http, post_local
 from core.routing.intent_router import Intent, IntentRouter, RouteResult
 
 logger = logging.getLogger(__name__)
@@ -724,6 +725,7 @@ class LocalLLMClient:
         self.model_name: str = model_name if model_name is not None else env_model
         self.timeout_seconds: float = timeout_seconds
         self.session: requests.Session = session or requests.Session()
+        self._direct_transport = session is None and is_loopback_http(self.api_base)
         self.router: IntentRouter = router or IntentRouter()
         self.fallback_engine: FallbackRuleEngine = FallbackRuleEngine(router=self.router)
         self.tools: list[dict[str, Any]] = SYSTEM_TOOLS
@@ -834,8 +836,11 @@ class LocalLLMClient:
     def _read_sse_stream(self, resp: requests.Response) -> Iterator[str]:
         """Построчное чтение и фильтрация `<think>`-тегов в потоке SSE."""
         resp.encoding = "utf-8"
+        yield from self._parse_sse_stream(resp.iter_lines(decode_unicode=True))
+
+    def _parse_sse_stream(self, lines: Iterator[str | bytes]) -> Iterator[str]:
         tag_filter = ThinkTagFilter()
-        for raw_line in resp.iter_lines(decode_unicode=True):
+        for raw_line in lines:
             if not raw_line:
                 continue
             chunk, is_done = self._parse_sse_line(raw_line)
@@ -862,6 +867,8 @@ class LocalLLMClient:
         system_prompt: str | None = None,
         history: list[dict[str, str]] | None = None,
         enable_thinking: bool | None = None,
+        cancelled: Callable[[], bool] | None = None,
+        deadline: float | None = None,
     ) -> Iterator[str]:
         """Потоковая генерация ответа через Server-Sent Events (SSE).
 
@@ -893,25 +900,43 @@ class LocalLLMClient:
 
         streamed = False
         try:
-            resp = self.session.post(
-                url,
-                json=payload,
-                timeout=self.timeout_seconds,
-                stream=True,
-            )
-            if resp.status_code == 200:
-                for chunk in self._read_sse_stream(resp):
-                    streamed = True
-                    yield chunk
-                if streamed:
-                    return
+            for chunk in self._completion_stream(url, payload, cancelled, deadline):
+                check_request(cancelled, deadline)
+                streamed = True
+                yield chunk
+            if streamed:
+                return
+        except (InterruptedError, TimeoutError):
+            raise
         except requests.RequestException as err:
             logger.warning("Ошибка потокового LLM запроса (%s). Запуск fallback.", err)
         except Exception as exc:
             logger.warning("Сбой потокового ответа LLM (%s). Запуск fallback.", exc)
 
         if not streamed:
+            check_request(cancelled, deadline)
             yield from self._fallback_stream(clean_text)
+
+    def _completion_stream(
+        self,
+        url: str,
+        payload: dict[str, Any],
+        cancelled: Callable[[], bool] | None,
+        deadline: float | None,
+    ) -> Iterator[str]:
+        check_request(cancelled, deadline)
+        if self._direct_transport and (cancelled is not None or deadline is not None):
+            with post_local(url, payload, self.timeout_seconds, cancelled, deadline) as local:
+                if local.status == 200:
+                    lines = iter(local.readline, b"")
+                    yield from self._parse_sse_stream(lines)
+            return
+        response = self.session.post(url, json=payload, timeout=self.timeout_seconds, stream=True)
+        try:
+            if response.status_code == 200:
+                yield from self._read_sse_stream(response)
+        finally:
+            response.close()
 
     def plan_actions(
         self,
@@ -920,6 +945,8 @@ class LocalLLMClient:
         system_prompt: str | None = None,
         history: list[dict[str, str]] | None = None,
         enable_thinking: bool | None = None,
+        cancelled: Callable[[], bool] | None = None,
+        deadline: float | None = None,
     ) -> list[dict[str, Any]]:
         """Генерация плана системных действий (Tool Calling) по промпту и кадру экрана.
 
@@ -929,11 +956,11 @@ class LocalLLMClient:
         user_content: Any
         if image_b64 is not None:
             user_content = [
-                {"type": "text", "text": prompt},
                 {
                     "type": "image_url",
                     "image_url": {"url": f"data:image/png;base64,{image_b64}"},
                 },
+                {"type": "text", "text": prompt},
             ]
         else:
             user_content = prompt
@@ -946,6 +973,11 @@ class LocalLLMClient:
             "(включая 'открой прикольное видео на ютуб на свой вкус'), обязательно вызывай "
             "search_web с engine='youtube' и конкретным интересным поисковым запросом."
         )
+        if image_b64 is not None:
+            sys_prompt += (
+                "\nК запросу приложено изображение окна. Используй видимый текст и элементы "
+                "на изображении при выборе следующего действия."
+            )
 
         payload: dict[str, Any] = {
             "model": self.model_name,
@@ -958,15 +990,37 @@ class LocalLLMClient:
         self._apply_thinking_option(payload, enable_thinking)
 
         try:
-            resp = self.session.post(url, json=payload, timeout=self.timeout_seconds)
-            if resp.status_code == 200:
-                actions = self._parse_tool_calls_from_response(resp.json())
+            parsed = self._completion_json(url, payload, cancelled, deadline)
+            check_request(cancelled, deadline)
+            if parsed is not None:
+                actions = self._parse_tool_calls_from_response(parsed)
                 if actions:
                     return actions
         except requests.RequestException as err:
             logger.warning("Ошибка планирования через LLM (%s). Переключение на fallback.", err)
 
         return self.fallback_engine.plan(prompt)
+
+    def _completion_json(
+        self,
+        url: str,
+        payload: dict[str, Any],
+        cancelled: Callable[[], bool] | None,
+        deadline: float | None,
+    ) -> dict[str, Any] | None:
+        check_request(cancelled, deadline)
+        if self._direct_transport and (cancelled is not None or deadline is not None):
+            with post_local(url, payload, self.timeout_seconds, cancelled, deadline) as local:
+                raw = local.read() if local.status == 200 else b""
+                check_request(cancelled, deadline)
+                try:
+                    data = json.loads(raw) if raw else None
+                except (ValueError, UnicodeDecodeError):
+                    data = None
+        else:
+            response = self.session.post(url, json=payload, timeout=self.timeout_seconds)
+            data = response.json() if response.status_code == 200 else None
+        return data if isinstance(data, dict) else None
 
     def _parse_tool_calls_from_response(self, data: dict[str, Any]) -> list[dict[str, Any]]:
         """Парсинг вызовов инструментов из ответа OpenAI Chat Completions."""

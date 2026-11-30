@@ -8,14 +8,22 @@ PyInstaller спецификация для GupkaCommander.
 """
 
 import sys
+import json
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_data_files
 
 block_cipher = None
 project_root = Path('.').resolve()
+sys.path.insert(0, str(project_root))
+from core.diagnostics import source_revision
+
+revision_path = Path(workpath) / 'build_revision.json'
+revision_path.parent.mkdir(parents=True, exist_ok=True)
+revision_path.write_text(json.dumps(source_revision(project_root)), encoding='utf-8')
 
 # 1. Сбор статических данных (assets, конфиги)
 datas = [
+    (str(revision_path), '.'),
     (str(project_root / 'assets'), 'assets'),
     (str(project_root / 'config' / 'commands.json'), 'config'),
     (str(project_root / 'config' / 'settings.json'), 'config'),

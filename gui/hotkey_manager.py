@@ -159,7 +159,7 @@ class HotkeyManager(QObject):
 
         def _worker() -> None:
             user32 = ctypes.windll.user32
-            thread_id = user32.GetCurrentThreadId()
+            thread_id = threading.get_native_id()
             self._win32_thread_id = thread_id
 
             # Регистрируем Alt+Space (MOD_ALT | MOD_NOREPEAT, VK_SPACE)

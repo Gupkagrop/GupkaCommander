@@ -189,6 +189,7 @@ class SpongePoreWidget(QWidget):
         self._target_audio_level: float = 0.0
         self._phase: float = 0.0
 
+        self._reduced_motion = False
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._on_tick)
 
@@ -228,6 +229,12 @@ class SpongePoreWidget(QWidget):
         self._sync_timer()
         self.update()
 
+    def set_reduced_motion(self, reduced: bool) -> None:
+        """Останавливает декоративную анимацию по системной настройке."""
+        self._reduced_motion = reduced
+        self._sync_timer()
+        self.update()
+
     @Slot(float)
     def set_audio_level(self, amplitude: float) -> None:
         """Обновляет уровень входящего голоса (0.0..1.0) для физики «впитывания»."""
@@ -256,7 +263,7 @@ class SpongePoreWidget(QWidget):
 
     def _desired_interval_ms(self) -> int:
         """Вычисляет интервал таймера: 0 (выкл), 67 мс (15 FPS) или 16 мс (60 FPS)."""
-        if self._collapsed or self._hidden_by_event:
+        if self._collapsed or self._hidden_by_event or self._reduced_motion:
             return 0
         if self._state in (PoreState.LISTENING, PoreState.PROCESSING, PoreState.SPEAKING):
             return _INTERVAL_ACTIVE_60_FPS_MS

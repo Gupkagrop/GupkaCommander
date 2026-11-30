@@ -20,6 +20,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import requests
@@ -255,6 +256,31 @@ def _select_llama_asset(releases: list[dict[str, Any]]) -> tuple[str, str] | Non
     return None
 
 
+def _llama_backend_assets(
+    releases: list[dict[str, Any]], backend: str
+) -> list[tuple[str, str]]:
+    """Выбирает из одного релиза движок и его обязательные библиотеки."""
+    for release in releases:
+        assets = release.get("assets", [])
+        if not isinstance(assets, list):
+            continue
+        archives = {
+            str(asset["name"]): str(asset["browser_download_url"])
+            for asset in assets
+            if isinstance(asset, dict) and asset.get("name") and asset.get("browser_download_url")
+        }
+        for name, url in archives.items():
+            suffix = f"-bin-win-{backend}-x64.zip"
+            if backend == "cuda":
+                part = name.partition("-bin-win-cuda-")[2]
+                runtime = f"cudart-llama-bin-win-cuda-{part}"
+                if name.startswith("llama-") and part.endswith("-x64.zip") and runtime in archives:
+                    return [(name, url), (runtime, archives[runtime])]
+            elif name.startswith("llama-") and name.endswith(suffix):
+                return [(name, url)]
+    return []
+
+
 def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> list[Path]:
     """Безопасно распаковывает zip-архив с защитой от обхода каталогов (Zip Slip)."""
     dest_resolved = dest_dir.resolve()
@@ -365,6 +391,26 @@ class DependencyManager:
 
         in_path = shutil.which("llama-server.exe")
         return Path(in_path) if in_path else None
+
+    def find_llama_backends(self) -> list[tuple[str, Path]]:
+        """Возвращает доступные изолированные движки и совместимый старый бинарник."""
+        discovered: list[tuple[str, Path]] = []
+        for backend in ("cuda", "vulkan", "cpu"):
+            directory = self.bin_dir / "llama" / backend
+            binary = next(directory.rglob("llama-server.exe"), None)
+            if binary is not None and binary.is_file():
+                discovered.append((backend, binary))
+
+        legacy = self.find_llama_server()
+        if legacy is not None and all(path != legacy for _, path in discovered):
+            siblings = legacy.parent
+            backend = "legacy"
+            if (siblings / "ggml-cuda.dll").is_file():
+                backend = "cuda"
+            elif (siblings / "ggml-vulkan.dll").is_file():
+                backend = "vulkan"
+            discovered.append((backend, legacy))
+        return discovered
 
     def _is_whisper_installed(self) -> bool:
         """Проверяет наличие локальных файлов Faster-Whisper в models/whisper."""
@@ -746,31 +792,88 @@ class DependencyManager:
             emit_progress(1, 1, 0.0)
             return
 
+        releases = self._get_llama_releases(session)
+        installed = False
+        for backend in ("cuda", "vulkan", "cpu"):
+            if installed and backend == "cpu":
+                break
+            if not _llama_backend_assets(releases, backend):
+                continue
+            try:
+                self.install_llama_backend(backend, session, cancel_event, emit_progress, releases)
+                installed = True
+            except (requests.RequestException, OSError, RuntimeError) as exc:
+                if cancel_event.is_set():
+                    raise InterruptedError("Установка движка отменена.") from exc
+                logger.warning("Не удалось установить движок %s: %s", backend, exc)
+        if not installed:
+            raise RuntimeError("Не удалось установить Windows x64 движок llama.cpp.")
+
+    @staticmethod
+    def _get_llama_releases(session: requests.Session) -> list[dict[str, Any]]:
         headers = {"User-Agent": "GupkaCommander/1.0", "Accept": "application/vnd.github+json"}
         resp = session.get(LLAMA_RELEASES_API, timeout=HTTP_TIMEOUT_S, headers=headers)
         resp.raise_for_status()
         releases = resp.json()
         if not isinstance(releases, list):
             raise RuntimeError("Некорректный ответ GitHub API для llama.cpp.")
+        return releases
 
-        selected = _select_llama_asset(releases)
-        if selected is None:
-            raise RuntimeError("Не найден подходящий Windows x64 архив llama.cpp.")
+    def install_llama_backend(
+        self,
+        backend: str,
+        session: requests.Session,
+        cancel_event: threading.Event,
+        emit_progress: Callable[[int, int, float], None],
+        releases: list[dict[str, Any]] | None = None,
+    ) -> Path:
+        """Устанавливает выбранный движок со всеми DLL, изолируя его от других сборок."""
+        if backend not in {"cuda", "vulkan", "cpu"}:
+            raise ValueError(f"Неизвестный движок llama.cpp: {backend}")
+        directory = self.bin_dir / "llama" / backend
+        installed = next(directory.rglob("llama-server.exe"), None)
+        if installed is not None:
+            return installed
 
-        asset_name, download_url = selected
-        archive_path = self.bin_dir / asset_name
-        spec = FileSpec(
-            url=download_url, relative_path=asset_name, label=asset_name, min_bytes=1024
-        )
-        self._download_single_file(spec, archive_path, session, cancel_event, emit_progress)
+        available = releases if releases is not None else self._get_llama_releases(session)
+        assets = _llama_backend_assets(available, backend)
+        if not assets:
+            raise RuntimeError(f"Не найден Windows x64 архив llama.cpp для {backend}.")
 
-        try:
-            _safe_extract_zip(archive_path, self.bin_dir)
-        finally:
-            archive_path.unlink(missing_ok=True)
+        root = directory.parent
+        root.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix=f".{backend}-", dir=root) as temp:
+            staging = Path(temp) / "package"
+            staging.mkdir()
+            self._extract_llama_assets(assets, staging, session, cancel_event, emit_progress)
+            binary = next(staging.rglob("llama-server.exe"), None)
+            if binary is None:
+                raise RuntimeError("Архив llama.cpp распакован, но llama-server.exe не найден.")
+            if cancel_event.is_set():
+                raise InterruptedError("Установка движка отменена.")
+            relative = binary.relative_to(staging)
+            staging.rename(directory)
+            return directory / relative
 
-        if self.find_llama_server() is None:
-            raise RuntimeError("Архив llama.cpp распакован, но llama-server.exe не найден.")
+    def _extract_llama_assets(
+        self,
+        assets: list[tuple[str, str]],
+        staging: Path,
+        session: requests.Session,
+        cancel_event: threading.Event,
+        emit_progress: Callable[[int, int, float], None],
+    ) -> None:
+        dll_target = staging
+        for asset_name, download_url in assets:
+            if Path(asset_name).name != asset_name:
+                raise ValueError("Недопустимое имя архива движка.")
+            archive = staging.parent / asset_name
+            spec = FileSpec(download_url, asset_name, asset_name, min_bytes=1024)
+            self._download_single_file(spec, archive, session, cancel_event, emit_progress)
+            _safe_extract_zip(archive, dll_target)
+            binary = next(staging.rglob("llama-server.exe"), None)
+            if binary is not None:
+                dll_target = binary.parent
 
     def download_items(
         self,

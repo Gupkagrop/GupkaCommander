@@ -331,7 +331,9 @@ class TestDependencyManagerCore:
         )
         res = manager.download_items(["llama_server"], session=mock_session)
         assert res.ok is True
-        assert manager.find_llama_server() == tmp_path / "bin" / "llama-server.exe"
+        installed = tmp_path / "bin" / "llama" / "vulkan" / "llama-server.exe"
+        assert manager.find_llama_server() == installed
+        assert manager.find_llama_backends() == [("vulkan", installed)]
 
     def test_format_size_and_get_bin_dir(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

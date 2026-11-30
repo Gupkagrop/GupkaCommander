@@ -109,6 +109,28 @@ def test_synthesizer_piper_streaming_playback() -> None:
     assert not synth.is_speaking()
 
 
+def test_synthesizer_reports_first_audio_write_once() -> None:
+    """Каждый поток речи сообщает о первой записи аудио ровно один раз."""
+    fake_voice = MagicMock()
+    fake_voice.sample_rate = 22050
+    fake_voice.synthesize.return_value = [MockAudioChunk(np.ones(1800, dtype=np.float32))]
+    stream = MockOutputStream()
+    synth = PiperSynthesizer(
+        voice_factory=lambda *_args, **_kwargs: fake_voice,
+        output_stream_factory=lambda **_kwargs: stream,
+    )
+    written_at_notification: list[int] = []
+
+    synth.speak_stream(
+        iter(["Первая фраза.", "Вторая фраза."]),
+        blocking=True,
+        on_playback_started=lambda: written_at_notification.append(len(stream.written_blocks)),
+    )
+
+    assert written_at_notification == [1]
+    assert len(stream.written_blocks) == 4
+
+
 def test_synthesizer_barge_in_stops_piper_stream() -> None:
     """Проверка мгновенного прерывания (Barge-In) при воспроизведении Piper."""
     # Создаем большой объем данных для синтеза

@@ -4,13 +4,17 @@
 > Проверяет смену состояний, Barge-In, буферизацию речи, вызовы хуков и жизненный цикл.
 """
 
+import json
 import queue
 import time
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+import pytest
 
+from core.voice.vad_detector import VADDetector
 from core.voice.voice_pipeline import (
     AudioCaptureProtocol,
     PipelineState,
@@ -122,6 +126,42 @@ class MockSynthesizer:
 
     def is_speaking(self) -> bool:
         return self._speaking
+
+
+def test_voice_settings_apply_to_loaded_vad(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Порог и пауза применяются к загруженному детектору без перезапуска."""
+    monkeypatch.setattr(VADDetector, "_init_session", lambda self: None)
+    settings = tmp_path / "settings.json"
+    settings.write_text(
+        json.dumps({"audio": {"vad_threshold": 0.7, "silence_duration_ms": 500}}),
+        encoding="utf-8",
+    )
+    pipeline = VoicePipeline.from_settings(settings)
+    detector = pipeline.vad_detector
+    assert isinstance(detector, VADDetector)
+    assert detector.threshold == 0.7
+    assert detector.silence_duration_ms == 500
+    quiet_voice = np.full(512, 0.015, dtype=np.float32)
+    assert not detector.process_chunk(quiet_voice)
+
+    settings.write_text(
+        json.dumps({"audio": {"vad_threshold": 0.3, "silence_duration_ms": 200}}),
+        encoding="utf-8",
+    )
+    pipeline.reload_engines_from_settings()
+    assert pipeline.vad_detector is detector
+    assert detector.threshold == 0.3
+    assert detector.silence_duration_ms == 200
+    assert detector.process_chunk(quiet_voice)
+
+    silence = np.zeros(512, dtype=np.float32)
+    for _ in range(6):
+        assert not detector.process_chunk(silence)
+        assert detector.is_speech_active
+    assert not detector.process_chunk(silence)
+    assert not detector.is_speech_active
 
 
 def test_pipeline_protocol_compliance() -> None:

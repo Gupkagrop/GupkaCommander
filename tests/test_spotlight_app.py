@@ -381,6 +381,7 @@ class TestGupkaCommanderAppUIAutomation:
     ) -> None:
         """Проверка ввода текста через UIA."""
         app, mock_uia, _ = app_with_uia
+        mock_uia.read_element_value.side_effect = ["", "admin", None]
         mock_uia.type_into_element.return_value = True
 
         resp = app.execute_command("введи в поле Логин текст admin")

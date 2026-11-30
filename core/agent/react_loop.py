@@ -10,12 +10,22 @@
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import logging
 import re
 import time
 from collections.abc import Callable
 from typing import Any, Literal
 
+import win32gui  # type: ignore[import-untyped]
+
+from core.agent.goal_verification import (
+    GoalEvidence,
+    driver_status,
+    find_app_window,
+    find_observation_evidence,
+    is_driver_check,
+)
 from core.agent.step_verifier import StateSnapshot, StepVerifier
 from core.agent.tool_registry import EngineType, ToolExecutionResult, ToolRegistry
 from core.brain.llm_client import LocalLLMClient, strip_thinking_tags
@@ -24,15 +34,20 @@ from core.failsafe import FailSafeMonitor, get_failsafe_monitor
 from core.memory.memory_manager import MemoryManager
 from core.uia.uia_controller import UIAutomationManager
 from core.vision.monitor_manager import MonitorInfo, MonitorManager
-from core.vision.screen_capture import ScreenCapture
+from core.vision.screen_capture import ScreenCapture, norm_to_screen
 from core.vision.som_annotator import SoMAnnotator
 
 logger = logging.getLogger(__name__)
 
 StepStatus = Literal["running", "done", "error"]
+TaskStatus = Literal["succeeded", "blocked", "needs_input", "cancelled", "failed"]
+TimingCallback = Callable[[str, float], None]
 
-_DEFAULT_MAX_STEPS = 8
+_DEFAULT_MAX_STEPS = 12
+_DEFAULT_BUDGET_SECONDS = 90.0
 _DEFAULT_MAX_BATCH = 3
+_NVIDIA_APP = "NVIDIA App.exe"
+_DRIVER_TAB_NAMES = {"drivers", "драйверы"}
 
 _BASE_REACT_SYSTEM_PROMPT = (
     "Ты автономный оператор Windows 11 GupkaCommander (режим ReAct). "
@@ -47,7 +62,10 @@ _BASE_REACT_SYSTEM_PROMPT = (
     "press_key (например ctrl+n, ctrl+shift+p, ctrl+k) или run_command "
     "(создание папок/файлов и их открытие). "
     "Никогда не нажимай кнопки рамки окна Свернуть/Закрыть, если пользователь не просил. "
-    "Когда цель достигнута, обязательно вызови finish_task с кратким итогом на русском языке."
+    "Когда цель достигнута, вызови finish_task с итогом на русском языке и evidence: "
+    "дословная строка из актуального наблюдения, которая подтверждает цель. "
+    "Завершай задачу после отдельного наблюдения, а не в одном пакете с действием. "
+    "Если без уточнения нельзя продолжить, укажи needs_input и сформулируй вопрос."
 )
 
 _WINDOW_CHROME_LABELS: frozenset[str] = frozenset(
@@ -91,6 +109,36 @@ class ReActRunResult:
     steps_executed: int
     aborted: bool = False
     duration_ms: float = 0.0
+    status: TaskStatus = "failed"
+    evidence: GoalEvidence | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class _Outcome:
+    status: TaskStatus
+    summary: str
+    evidence: GoalEvidence | None = None
+
+
+@dataclasses.dataclass
+class _RunContext:
+    deadline: float
+    max_steps: int
+    on_timing: TimingCallback | None = None
+    steps: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    app_context: str = ""
+    escalated: bool = False
+    hint: str = ""
+    extended: bool = False
+    last_failed_target: tuple[str, dict[str, Any]] | None = None
+    last_failed_scene: tuple[GoalEvidence, ...] = ()
+
+    def record(self, stage: str, started: float) -> None:
+        if self.on_timing is not None:
+            try:
+                self.on_timing(stage, (time.perf_counter() - started) * 1000.0)
+            except Exception as exc:
+                logger.debug("Ошибка записи длительности этапа %s: %s", stage, exc)
 
 
 @dataclasses.dataclass
@@ -101,7 +149,10 @@ class _Observation:
     summary_text: str
     app_context: str
     image_b64: str | None = None
+    image_region: MonitorInfo | None = None
     uia_elements: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    foreground_id: int | None = None
+    evidence: tuple[GoalEvidence, ...] = ()
 
 
 class ReActEngine:
@@ -123,6 +174,7 @@ class ReActEngine:
         max_speculative_batch: int = _DEFAULT_MAX_BATCH,
         always_capture_vision: bool = False,
         on_step_event: Callable[[AgentStepEvent], None] | None = None,
+        budget_seconds: float = _DEFAULT_BUDGET_SECONDS,
     ) -> None:
         """Инициализация ReAct-движка."""
         self.llm_client = llm_client
@@ -145,6 +197,7 @@ class ReActEngine:
             failsafe_monitor=self.failsafe_monitor,
         )
         self.max_steps = max(1, max_steps)
+        self.budget_seconds = max(0.01, budget_seconds)
         self.max_speculative_batch = max(1, min(4, max_speculative_batch))
         self.always_capture_vision = always_capture_vision
         self.on_step_event = on_step_event
@@ -206,16 +259,21 @@ class ReActEngine:
                 window_title=None,
                 max_depth=6,
                 monitor=monitor,
+                interactive_only=False,
             )
+            items = [item for item in items if not item.get("is_offscreen", False)]
             if not items:
                 return ("", [])
             lines = [
                 f"[{i}] {el.get('control_type', 'Element')} "
                 f'"{el.get("name") or el.get("automation_id")}" '
                 f"@ {el.get('norm_center', el.get('global_center', (0, 0)))}"
+                + (f" значение={str(el['value'])[:200]!r}" if el.get("value") is not None else "")
                 for i, el in enumerate(items[:40], start=1)
             ]
             return ("UIA элементы:\n" + "\n".join(lines), items)
+        except InterruptedError:
+            raise
         except Exception as exc:
             logger.debug("Ошибка наблюдения UIA: %s", exc)
             return ("", [])
@@ -224,26 +282,60 @@ class ReActEngine:
         self,
         monitor: MonitorInfo,
         uia_elements: list[dict[str, Any]],
+        region: MonitorInfo | None = None,
     ) -> tuple[str | None, str]:
-        """Захватывает активный монитор и накладывает SoM-метки [1..N] без мутации оригинала."""
+        """Захватывает видимую область окна и накладывает SoM-метки."""
         if self.screen_capture is None:
             return (None, "")
         try:
             frame = self.screen_capture.capture_frame(
                 monitor_index=monitor.index,
-                include_base64=True,
+                include_base64=False,
             )
+            if region is not None:
+                frame = frame.crop(region)
+                uia_elements = self._crop_elements(uia_elements, region)
             if uia_elements:
                 annotated = self.som_annotator.annotate_frame(
                     frame,
                     uia_elements,
-                    monitor=monitor,
+                    monitor=region or monitor,
                 )
                 return (annotated.frame.b64, f"SoM элементы:\n{annotated.manifest[:1200]}")
             return (frame.b64, "")
         except Exception as exc:
             logger.debug("Ошибка захвата SoM Vision: %s", exc)
             return (None, "")
+
+    @staticmethod
+    def _crop_elements(elements: list[dict[str, Any]], region: MonitorInfo) -> list[dict[str, Any]]:
+        cropped = []
+        for element in elements:
+            rect = element.get("rect")
+            if not isinstance(rect, dict):
+                continue
+            center_x = (int(rect.get("left", 0)) + int(rect.get("right", 0))) // 2
+            center_y = (int(rect.get("top", 0)) + int(rect.get("bottom", 0))) // 2
+            if region.contains(center_x, center_y):
+                cropped.append({key: val for key, val in element.items() if key != "norm_bbox"})
+        return cropped
+
+    @staticmethod
+    def _window_region(hwnd: int | None, monitor: MonitorInfo) -> MonitorInfo | None:
+        if hwnd is None:
+            return None
+        try:
+            left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+        except win32gui.error:
+            return None
+        left, top = max(left, monitor.left), max(top, monitor.top)
+        right, bottom = min(right, monitor.right), min(bottom, monitor.bottom)
+        if right - left < 32 or bottom - top < 32:
+            return None
+        bounds = (left, top, right - left, bottom - top)
+        if bounds == monitor.rect:
+            return None
+        return dataclasses.replace(monitor, left=left, top=top, width=bounds[2], height=bounds[3])
 
     @staticmethod
     def _filter_som_elements(
@@ -263,17 +355,21 @@ class ReActEngine:
 
     def _observe(self, escalate_to_vision: bool, goal: str = "") -> _Observation:
         """Выполняет фазу Observe с эскалацией каналов (CDP/UIA -> SoM Vision)."""
+        self.som_annotator.build_elements(())
+        foreground_id = self.step_verifier.foreground_id()
         monitor = self._get_active_monitor()
         parts: list[str] = [
             f"Активный монитор #{monitor.index} ({monitor.width}x{monitor.height}, "
             f"offset={monitor.left},{monitor.top})"
         ]
 
-        cdp_block, cdp_ctx = self._observe_browser()
+        cdp_block, cdp_ctx = (
+            self._observe_browser() if self.step_verifier.browser_is_active() else ("", "")
+        )
         if cdp_block:
             parts.append(cdp_block)
 
-        uia_block, uia_elements = self._observe_uia(monitor)
+        uia_block, uia_elements = self._observe_uia(monitor) if not cdp_block else ("", [])
         if uia_block:
             parts.append(uia_block)
 
@@ -283,9 +379,14 @@ class ReActEngine:
             or (not cdp_block and len(uia_elements) <= 6)
         )
         image_b64: str | None = None
+        region = None
         if need_vision:
             som_candidates = self._filter_som_elements(goal, uia_elements)
-            image_b64, som_block = self._observe_vision_som(monitor, som_candidates)
+            if isinstance(self.screen_capture, ScreenCapture):
+                region = self._window_region(foreground_id, monitor)
+            image_b64, som_block = self._observe_vision_som(monitor, som_candidates, region)
+            if region and image_b64:
+                parts.append("Кадр ограничен окном. Для click_screen используй координаты кадра.")
             if som_block:
                 parts.append(som_block)
 
@@ -295,7 +396,19 @@ class ReActEngine:
             summary_text="\n\n".join(parts),
             app_context=app_ctx,
             image_b64=image_b64,
+            image_region=region if image_b64 else None,
             uia_elements=uia_elements,
+            foreground_id=foreground_id,
+            evidence=tuple(
+                [GoalEvidence("dom", line) for line in cdp_block.splitlines()[2:]]
+                + [
+                    GoalEvidence("uia", label)
+                    for element in uia_elements[:40]
+                    for key in ("name", "value")
+                    if isinstance(label := element.get(key), str) and label.strip()
+                ]
+                + ([GoalEvidence("dom", cdp_ctx)] if cdp_ctx else [])
+            ),
         )
 
     def _build_system_prompt(self, goal: str) -> str:
@@ -362,29 +475,6 @@ class ReActEngine:
             return "Завершение задачи"
         return tool_name
 
-    def _is_llm_healthy(self) -> bool:
-        """Безопасная проверка доступности LLM-сервера."""
-        try:
-            return bool(self.llm_client.is_healthy())
-        except Exception:
-            return False
-
-    def _fallback_summary(self, goal: str, executed_steps: list[dict[str, Any]]) -> str:
-        """Строит чистый русский итог при отсутствии явного finish_task."""
-        if executed_steps:
-            last_out = str(executed_steps[-1].get("output", "")).strip()
-            if last_out:
-                return strip_thinking_tags(last_out)
-        if self._is_llm_healthy():
-            try:
-                reply = self.llm_client.generate_response(goal)
-                cleaned = strip_thinking_tags(reply)
-                if cleaned:
-                    return cleaned
-            except Exception as exc:
-                logger.debug("Ошибка fallback generate_response: %s", exc)
-        return strip_thinking_tags(self.llm_client.fallback_engine.respond(goal))
-
     def _save_episode_safe(
         self,
         goal: str,
@@ -407,244 +497,429 @@ class ReActEngine:
         except Exception as exc:
             logger.warning("Не удалось сохранить эпизод в память: %s", exc)
 
+    def _snapshot(self, monitor: MonitorInfo, engine: EngineType) -> StateSnapshot:
+        return self.step_verifier.capture_snapshot(
+            monitor_index=monitor.index,
+            include_uia=engine in ("UIA", "Fast-Path", "Vision"),
+            include_dom=engine == "CDP",
+            include_screen=engine == "Vision",
+        )
+
     def _execute_action_item(
         self,
         step_index: int,
-        action: dict[str, Any],
+        tool_name: str,
+        params: dict[str, Any],
         monitor: MonitorInfo,
+        context: _RunContext,
         callback: Callable[[AgentStepEvent], None] | None,
-    ) -> tuple[ToolExecutionResult, StateSnapshot, StateSnapshot, float]:
-        """Исполняет одно действие со снимками до/после и отправкой событий UI."""
-        tool_name = str(action.get("tool", "")).strip()
-        raw_params = action.get("parameters", {})
-        params = dict(raw_params) if isinstance(raw_params, dict) else {}
+        expected_focus: int | None,
+    ) -> tuple[ToolExecutionResult, bool]:
         engine = self.tool_registry.infer_engine(tool_name)
         title = self._format_action_title(tool_name, params)
-
         self._emit_event(
-            callback,
-            AgentStepEvent(
-                step_index=step_index,
-                max_steps=self.max_steps,
-                engine=engine,
-                title=title,
-                status="running",
-            ),
+            callback, AgentStepEvent(step_index, context.max_steps, engine, title, "running")
         )
-        t0 = time.perf_counter()
-        before = self.step_verifier.capture_snapshot(monitor_index=monitor.index)
+        started = time.perf_counter()
+        verification_start = time.perf_counter()
+        before = self._snapshot(monitor, engine)
+        context.record("verification", verification_start)
+        self._check_budget(context)
+        if expected_focus is not None and self.step_verifier.foreground_id() != expected_focus:
+            return ToolExecutionResult(
+                tool_name,
+                False,
+                "Активное окно изменилось перед действием.",
+                engine,
+                error="focus_changed",
+            ), False
+        action_start = time.perf_counter()
         result = self.tool_registry.execute(tool_name, params)
-        after = self.step_verifier.capture_snapshot(monitor_index=monitor.index)
-        duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-
+        context.record("action", action_start)
+        self.step_verifier.check_failsafe()
+        verification_start = time.perf_counter()
+        after = self._snapshot(monitor, engine)
+        verification = self.step_verifier.verify_step(
+            tool_name, params, before, after, result.success
+        )
+        context.record("verification", verification_start)
+        elapsed = round((time.perf_counter() - started) * 1000, 2)
+        context.steps.append(
+            {
+                "step": step_index,
+                "tool": tool_name,
+                "params": params,
+                "engine": result.engine,
+                "success": result.success,
+                "output": result.output,
+                "duration_ms": elapsed,
+                "state_changed": verification.state_changed,
+                "progress": (
+                    result.success
+                    and bool(
+                        before.uia_signature != after.uia_signature
+                        or before.dom_signature != after.dom_signature
+                        or before.foreground_id != after.foreground_id
+                        or result.evidence
+                    )
+                ),
+            }
+        )
+        self.step_verifier.check_failsafe()
         self._emit_event(
             callback,
             AgentStepEvent(
-                step_index=step_index,
-                max_steps=self.max_steps,
-                engine=engine,
-                title=title,
-                status="done" if result.success else "error",
-                duration_ms=duration_ms,
-                detail=result.output,
+                step_index,
+                context.max_steps,
+                engine,
+                title,
+                "done" if result.success else "error",
+                elapsed,
+                result.output,
             ),
         )
-        return result, before, after, duration_ms
+        if verification.should_escalate and not result.success:
+            context.escalated = verification.next_engine_hint == "Vision"
+            context.hint = (
+                f"{result.output} {verification.reason} Получи новые данные или смени способ."
+            )
+        return result, verification.loop_detected
 
     def _plan_step_actions(
         self,
         goal: str,
         step_idx: int,
         obs: _Observation,
-        executed_steps: list[dict[str, Any]],
-        escalate_hint: str,
+        context: _RunContext,
         system_prompt: str,
         callback: Callable[[AgentStepEvent], None] | None,
     ) -> list[dict[str, Any]]:
-        """Фаза Think: запрос действий у LocalLLMClient с отправкой событий в UI."""
         step_prompt = self._build_step_prompt(
-            goal, step_idx, self.max_steps, obs, executed_steps, escalate_hint
+            goal, step_idx, context.max_steps, obs, context.steps, context.hint
         )
         self._emit_event(
             callback,
             AgentStepEvent(
-                step_index=step_idx,
-                max_steps=self.max_steps,
-                engine="LLM",
-                title=f"Планирование шага {step_idx}",
-                status="running",
+                step_idx, context.max_steps, "LLM", f"Планирование шага {step_idx}", "running"
             ),
         )
-        t0 = time.perf_counter()
-        actions = self.llm_client.plan_actions(
-            prompt=step_prompt,
-            image_b64=obs.image_b64,
-            system_prompt=system_prompt,
-        )
-        think_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        self._emit_event(
-            callback,
-            AgentStepEvent(
-                step_index=step_idx,
-                max_steps=self.max_steps,
-                engine="LLM",
-                title=f"План шага {step_idx} готов ({len(actions)})",
-                status="done" if actions else "error",
-                duration_ms=think_ms,
-            ),
-        )
-        return actions
+        started = time.perf_counter()
+        kwargs: dict[str, Any] = {}
+        # Инъецированные клиенты прежнего интерфейса остаются совместимыми.
+        parameters = inspect.signature(self.llm_client.plan_actions).parameters
+        if "cancelled" in parameters and "deadline" in parameters:
+            kwargs.update(cancelled=self.failsafe_monitor.is_interrupted, deadline=context.deadline)
+        try:
+            return self.llm_client.plan_actions(
+                prompt=step_prompt, image_b64=obs.image_b64, system_prompt=system_prompt, **kwargs
+            )
+        finally:
+            context.record("planning", started)
 
-    def _execute_speculative_batch(
+    def _check_budget(self, context: _RunContext) -> None:
+        self.step_verifier.check_failsafe()
+        if time.monotonic() >= context.deadline:
+            raise TimeoutError("Истекло время выполнения задачи.")
+
+    @staticmethod
+    def _finish(
+        params: dict[str, Any],
+        obs: _Observation,
+        context: _RunContext,
+    ) -> _Outcome | None:
+        summary = strip_thinking_tags(str(params.get("summary", ""))).strip()
+        if params.get("needs_input") is True:
+            return _Outcome("needs_input", summary or "Уточните, как продолжить задачу.")
+        if params.get("success") is not True:
+            return _Outcome("blocked", summary or "Подтверждение результата не получено.")
+        evidence = find_observation_evidence(str(params.get("evidence", "")), obs.evidence)
+        if evidence is None:
+            context.hint = (
+                "Итог пока не подтверждён. Укажи дословную цитату из актуального состояния."
+            )
+            return None
+        return _Outcome("succeeded", summary or evidence.detail, evidence)
+
+    @staticmethod
+    def _target_bound(tool: str) -> bool:
+        return tool.startswith(("browser_", "click_", "type_")) or tool in (
+            "press_key",
+            "scroll_screen",
+        )
+
+    def _execute_batch(
         self,
         step_idx: int,
         actions: list[dict[str, Any]],
-        monitor: MonitorInfo,
-        executed_steps: list[dict[str, Any]],
+        obs: _Observation,
+        context: _RunContext,
         callback: Callable[[AgentStepEvent], None] | None,
-    ) -> tuple[bool, bool, str, bool, bool, str]:
-        """Исполняет 1..3 спекулятивных действия с pre-check и верификацией каждого шага.
-
-        Returns:
-            (finished, task_success, final_summary, escalate_to_vision, loop_hit, escalate_hint)
-        """
+    ) -> _Outcome | None:
         for batch_pos, action in enumerate(actions[: self.max_speculative_batch]):
-            self.step_verifier.check_failsafe()
-            tool_name = str(action.get("tool", "")).strip()
+            self._check_budget(context)
+            tool = str(action.get("tool", "")).strip()
             raw_params = action.get("parameters", {})
-            params = dict(raw_params) if isinstance(raw_params, dict) else {}
+            params = raw_params if isinstance(raw_params, dict) else {}
+            if tool == "finish_task":
+                if batch_pos != 0:
+                    break
+                if self._focus_changed(obs):
+                    context.hint = "Активное окно изменилось. Проверь итог на новом наблюдении."
+                    break
+                return self._finish(params, obs, context)
+            if tool == "click_screen" and obs.image_region is not None:
+                params = self._resolve_screen_click(params, obs.image_region)
+            if not self._can_act(tool, params, obs, context, batch_pos):
+                break
+            if tool == "wait_seconds":
+                remaining = max(0.0, context.deadline - time.monotonic())
+                seconds = params.get("seconds")
+                if isinstance(seconds, (int, float)):
+                    params = {**params, "seconds": min(seconds, remaining)}
+            expected_focus = obs.foreground_id if self._target_bound(tool) else None
+            result, loop = self._execute_action_item(
+                step_idx,
+                tool,
+                params,
+                obs.monitor,
+                context,
+                callback,
+                expected_focus,
+            )
+            if result.error == "safety_gate_blocked":
+                return _Outcome("blocked", result.output)
+            if loop or not result.success:
+                context.last_failed_target = (tool, params)
+                context.last_failed_scene = obs.evidence
+                context.hint = context.hint or result.output
+                break
+        return None
 
-            if batch_pos > 0:
-                ok_pre, pre_reason = self.step_verifier.precheck_speculative_step(tool_name, params)
-                if not ok_pre:
-                    return (
-                        False,
-                        False,
-                        "",
-                        False,
-                        False,
-                        f"Спекулятивный шаг '{tool_name}' отменён: {pre_reason}",
+    def _focus_changed(self, obs: _Observation) -> bool:
+        return (
+            obs.foreground_id is not None
+            and self.step_verifier.foreground_id() != obs.foreground_id
+        )
+
+    @staticmethod
+    def _resolve_screen_click(params: dict[str, Any], region: MonitorInfo) -> dict[str, Any]:
+        x, y = norm_to_screen(
+            int(params.get("x", 0)),
+            int(params.get("y", 0)),
+            region.width - 1,
+            region.height - 1,
+            left=region.left,
+            top=region.top,
+        )
+        return {**params, "x": x, "y": y, "normalized": False, "monitor_index": region.index}
+
+    def _can_act(
+        self,
+        tool: str,
+        params: dict[str, Any],
+        obs: _Observation,
+        context: _RunContext,
+        position: int,
+    ) -> bool:
+        if self._target_bound(tool) and self._focus_changed(obs):
+            context.hint = "Активное окно изменилось. Проверь цель на новом наблюдении."
+            return False
+        if tool in {"click_screen", "click_som"} and obs.image_region is not None:
+            if self._window_region(obs.foreground_id, obs.monitor) != obs.image_region:
+                context.hint = "Геометрия окна изменилась. Обнови кадр перед кликом."
+                return False
+        if position > 0:
+            # Индексы и координаты действуют только в кадре, для которого составлен план.
+            if tool in ("click_som", "click_screen", "browser_click", "browser_type"):
+                context.hint = (
+                    "После предыдущего действия обнови наблюдение перед кликом или вводом."
+                )
+                return False
+            checked, reason = self.step_verifier.precheck_speculative_step(tool, params)
+            if not checked:
+                context.hint = reason
+                return False
+        if (
+            context.last_failed_target == (tool, params)
+            and context.last_failed_scene == obs.evidence
+        ):
+            context.escalated = True
+            context.hint = "Это действие уже не сработало в том же состоянии. Выбери другой способ."
+            return False
+        return True
+
+    def _run_steps(
+        self,
+        goal: str,
+        context: _RunContext,
+        callback: Callable[[AgentStepEvent], None] | None,
+    ) -> _Outcome:
+        system_prompt = self._build_system_prompt(goal)
+        for step_idx in range(1, 2 * context.max_steps + 1):
+            if (
+                step_idx > context.max_steps and not context.extended
+            ) or time.monotonic() >= context.deadline:
+                if not self._extend_budget(context):
+                    break
+            self.step_verifier.check_failsafe()
+            self._emit_event(
+                callback,
+                AgentStepEvent(
+                    step_idx, context.max_steps, "UIA", "Проверяю состояние окна", "running"
+                ),
+            )
+            started = time.perf_counter()
+            obs = self._observe(context.escalated, goal=goal)
+            context.record("observation", started)
+            context.app_context = obs.app_context
+            try:
+                self._check_budget(context)
+                actions = self._plan_step_actions(
+                    goal, step_idx, obs, context, system_prompt, callback
+                )
+                self._check_budget(context)
+                outcome = self._execute_batch(step_idx, actions, obs, context, callback)
+            except TimeoutError:
+                if self._extend_budget(context):
+                    continue
+                break
+            if outcome is not None:
+                return outcome
+            if not actions:
+                break
+        return self._blocked_outcome(context)
+
+    def _extend_budget(self, context: _RunContext) -> bool:
+        if context.extended or not any(step["progress"] for step in context.steps):
+            return False
+        context.extended = True
+        context.deadline = time.monotonic() + self.budget_seconds
+        return True
+
+    @staticmethod
+    def _blocked_outcome(context: _RunContext) -> _Outcome:
+        summary = "Не удалось подтвердить выполнение задачи."
+        if context.steps:
+            last_step = context.steps[-1]
+            output = strip_thinking_tags(str(last_step.get("output", ""))).strip()
+            if output:
+                summary += f" Последнее действие: {output}"
+        return _Outcome("blocked", summary)
+
+    def _check_nvidia_driver(
+        self,
+        context: _RunContext,
+        callback: Callable[[AgentStepEvent], None] | None,
+    ) -> _Outcome:
+        """Открывает только вкладку драйверов и считывает состояние из NVIDIA App."""
+        if self.uia_manager is None:
+            return _Outcome("blocked", "Служба чтения интерфейса Windows недоступна.")
+        context.app_context = "NVIDIA App"
+        self._emit_event(
+            callback, AgentStepEvent(1, 2, "Fast-Path", "Ищу окно NVIDIA App", "running")
+        )
+        os_controller = self.tool_registry.os_controller
+        window = find_app_window(os_controller, _NVIDIA_APP)
+        if window is None:
+            apps = self.tool_registry.app_finder.find("NVIDIA App")
+            if not any(app.name.strip().casefold() == "nvidia app" for app in apps):
+                return _Outcome("blocked", "NVIDIA App не найдено среди установленных приложений.")
+            self._check_budget(context)
+            self.tool_registry.execute("open_application", {"app_name": "NVIDIA App"})
+            startup_deadline = min(context.deadline, time.monotonic() + 10.0)
+            while window is None and time.monotonic() < startup_deadline:
+                self.failsafe_monitor.abort_event.wait(0.2)
+                self._check_budget(context)
+                window = find_app_window(os_controller, _NVIDIA_APP)
+        if window is None:
+            return _Outcome("blocked", "Окно NVIDIA App не появилось.")
+        self._emit_event(callback, AgentStepEvent(2, 2, "UIA", "Читаю статус драйвера", "running"))
+        return self._read_driver_window(window[0], context)
+
+    def _read_driver_window(self, hwnd: int, context: _RunContext) -> _Outcome:
+        uia = self.uia_manager
+        if uia is None:
+            return _Outcome("blocked", "Служба чтения интерфейса Windows недоступна.")
+        deadline = min(context.deadline, time.monotonic() + 6)
+        navigated = False
+        while time.monotonic() < deadline:
+            self._check_budget(context)
+            started = time.perf_counter()
+            elements = uia.inspect_window_elements(hwnd=hwnd, max_depth=12, interactive_only=False)
+            context.record("observation", started)
+            labels = [
+                label
+                for item in elements
+                if not item.get("is_offscreen", False)
+                and isinstance(label := item.get("name"), str)
+                and label.strip()
+            ]
+            evidence = driver_status(labels)
+            if evidence is not None:
+                return _Outcome("succeeded", evidence.detail, evidence)
+            if not navigated:
+                tab = next(
+                    (label for label in labels if label.strip().casefold() in _DRIVER_TAB_NAMES), ""
+                )
+                if tab:
+                    self._check_budget(context)
+                    foreground_before = self.step_verifier.foreground_id()
+                    clicked = uia.click_exact_element(hwnd, tab)
+                    # Первое нажатие в фоновом окне может только перевести в него фокус.
+                    navigated = clicked and not (
+                        foreground_before != hwnd and self.step_verifier.foreground_id() == hwnd
                     )
-
-            result, before, after, dur_ms = self._execute_action_item(
-                step_idx, action, monitor, callback
-            )
-            verify = self.step_verifier.verify_step(
-                tool_name, params, before, after, result.success
-            )
-            executed_steps.append(
-                {
-                    "step": step_idx,
-                    "tool": tool_name,
-                    "params": params,
-                    "engine": result.engine,
-                    "success": result.success,
-                    "output": result.output,
-                    "duration_ms": dur_ms,
-                    "state_changed": verify.state_changed,
-                }
-            )
-            if verify.interrupted:
-                raise InterruptedError(verify.reason or "Прервано FailSafe")
-            if result.finished:
-                return True, result.success, strip_thinking_tags(result.output), False, False, ""
-            if verify.loop_detected:
-                hint = f"{verify.reason} Переключись на {verify.next_engine_hint or 'Vision'}."
-                return False, False, "", True, True, hint
-            if verify.should_escalate:
-                return False, False, "", verify.next_engine_hint == "Vision", False, verify.reason
-
-        return False, False, "", False, False, ""
+            self.failsafe_monitor.abort_event.wait(0.25)
+        return _Outcome(
+            "blocked", "NVIDIA App открыто, но статус на вкладке «Драйверы» прочитать не удалось."
+        )
 
     def run(
         self,
         goal: str,
         on_step_event: Callable[[AgentStepEvent], None] | None = None,
+        *,
+        on_timing: TimingCallback | None = None,
     ) -> str:
-        """Запускает цикл ReAct и возвращает чистый русский итог для TTS/Chat."""
-        return self.run_task(goal, on_step_event=on_step_event).summary
+        """Возвращает итог задачи для озвучивания и истории диалога."""
+        return self.run_task(goal, on_step_event, on_timing=on_timing).summary
 
     def run_task(
         self,
         goal: str,
         on_step_event: Callable[[AgentStepEvent], None] | None = None,
+        *,
+        on_timing: TimingCallback | None = None,
     ) -> ReActRunResult:
-        """Полный прогон цикла Observe -> Think -> Act -> Verify со структурированным итогом."""
+        """Запускает цикл действий и формирует проверяемый итог."""
         clean_goal = goal.strip()
-        run_start = time.perf_counter()
+        started = time.perf_counter()
         self.step_verifier.reset()
-
-        if not clean_goal:
-            empty = ReActRunResult(
-                summary="Пустой запрос.", success=False, steps=[], steps_executed=0
-            )
-            self.last_result = empty
-            return empty
-
-        system_prompt = self._build_system_prompt(clean_goal)
-        executed_steps: list[dict[str, Any]] = []
-        escalate_to_vision, escalate_hint, consecutive_loops = False, "", 0
-        final_summary, task_success, aborted, last_app_ctx = "", False, False, ""
-
+        context = _RunContext(time.monotonic() + self.budget_seconds, self.max_steps, on_timing)
         try:
-            for step_idx in range(1, self.max_steps + 1):
-                self.step_verifier.check_failsafe()
-                obs = self._observe(escalate_to_vision, goal=clean_goal)
-                last_app_ctx = obs.app_context
-
-                actions = self._plan_step_actions(
-                    clean_goal,
-                    step_idx,
-                    obs,
-                    executed_steps,
-                    escalate_hint,
-                    system_prompt,
-                    on_step_event,
-                )
-                if not actions:
-                    final_summary = self._fallback_summary(clean_goal, executed_steps)
-                    task_success = bool(executed_steps and executed_steps[-1].get("success"))
-                    break
-
-                done, ok, summary, esc_vis, loop_hit, esc_hint = self._execute_speculative_batch(
-                    step_idx, actions, obs.monitor, executed_steps, on_step_event
-                )
-                escalate_to_vision, escalate_hint = esc_vis, esc_hint
-                consecutive_loops = (consecutive_loops + 1) if loop_hit else 0
-                if done:
-                    final_summary, task_success = summary, ok
-                    break
-                if consecutive_loops >= 2:
-                    final_summary = (
-                        "Задача остановлена: интерфейс перестал реагировать на повторные действия."
-                    )
-                    task_success = False
-                    break
-                if not self._is_llm_healthy() and executed_steps:
-                    final_summary = self._fallback_summary(clean_goal, executed_steps)
-                    task_success = bool(executed_steps[-1].get("success"))
-                    break
+            if is_driver_check(clean_goal):
+                outcome = self._check_nvidia_driver(context, on_step_event)
+            elif clean_goal:
+                outcome = self._run_steps(clean_goal, context, on_step_event)
+            else:
+                outcome = _Outcome("failed", "Пустой запрос.")
         except InterruptedError:
-            aborted, task_success = True, False
-            final_summary = "Выполнение остановлено по сигналу безопасности (Esc)."
-
-        if not final_summary:
-            final_summary = self._fallback_summary(clean_goal, executed_steps)
-            task_success = (
-                bool(executed_steps and executed_steps[-1].get("success")) and not aborted
-            )
-
-        final_summary = strip_thinking_tags(final_summary)
+            outcome = _Outcome("cancelled", "Выполнение остановлено по сигналу безопасности (Esc).")
+        except TimeoutError:
+            outcome = self._blocked_outcome(context)
+        succeeded = outcome.status == "succeeded"
         self._save_episode_safe(
-            clean_goal, executed_steps, final_summary, task_success, last_app_ctx
+            clean_goal, context.steps, outcome.summary, succeeded, context.app_context
         )
-        run_res = ReActRunResult(
-            summary=final_summary,
-            success=task_success,
-            steps=executed_steps,
-            steps_executed=len(executed_steps),
-            aborted=aborted,
-            duration_ms=round((time.perf_counter() - run_start) * 1000.0, 2),
+        result = ReActRunResult(
+            summary=outcome.summary,
+            success=succeeded,
+            steps=context.steps,
+            steps_executed=len(context.steps),
+            aborted=outcome.status == "cancelled",
+            duration_ms=round((time.perf_counter() - started) * 1000, 2),
+            status=outcome.status,
+            evidence=outcome.evidence,
         )
-        self.last_result = run_res
-        return run_res
+        self.last_result = result
+        return result

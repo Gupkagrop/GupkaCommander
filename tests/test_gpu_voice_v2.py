@@ -253,7 +253,7 @@ class TestQwenTTSSynthesizer:
         assert mock_session.post.call_count == 1
         assert mock_fallback.speak.call_count == 3
 
-        # При cooldown_seconds=0.0 следующее предложение снова пробует /tts и восстанавливается
+        # Даже без глобального cooldown остаток ответа озвучивает Piper.
         written_blocks: list[np.ndarray] = []
         abort_event = threading.Event()
         mock_session_rec = MagicMock(spec=requests.Session)
@@ -268,9 +268,35 @@ class TestQwenTTSSynthesizer:
             session=mock_session_rec,
         )
         synth_rec.speak_stream(iter(["Сбойная фраза.", "Восстановленная фраза."]), blocking=True)
+        assert mock_session_rec.post.call_count == 1
+        assert mock_fallback_rec.speak.call_count == 2
+        assert synth_rec.backend == QwenTTSSynthesizer.BACKEND_FALLBACK
+        assert not written_blocks
+        # Следующая сессия может восстановить Qwen.
+        synth_rec.speak("Новая задача.", blocking=True)
         assert mock_session_rec.post.call_count == 2
-        assert mock_fallback_rec.speak.call_count == 1
+        assert mock_fallback_rec.speak.call_count == 2
         assert synth_rec.backend == QwenTTSSynthesizer.BACKEND_QWEN_TTS
+        assert written_blocks
+
+    def test_prepare_probes_real_synthesis_without_playback(self) -> None:
+        """Доступность TTS проверяется через синтез, а пробная речь не воспроизводится."""
+        session = MagicMock(spec=requests.Session)
+        session.get.return_value.ok = True
+        session.post.return_value.content = _make_wav_bytes(np.zeros(160, dtype=np.int16))
+        output = MagicMock()
+        fallback = MagicMock(spec=SynthesizerProtocol)
+        synth = QwenTTSSynthesizer(
+            session=session, output_stream_factory=output, fallback_synthesizer=fallback
+        )
+
+        synth.prepare()
+
+        session.get.assert_called_once_with("http://127.0.0.1:8081/health", timeout=0.4)
+        assert session.post.call_args.args == ("http://127.0.0.1:8081/tts",)
+        assert not synth.is_in_cooldown
+        output.assert_not_called()
+        fallback.speak.assert_not_called()
 
 
 class TestGigaAMOnnxTranscriber:
@@ -281,7 +307,7 @@ class TestGigaAMOnnxTranscriber:
         audio = np.sin(2 * np.pi * 440.0 * np.arange(16000) / 16000.0).astype(np.float32)
         mel = compute_log_mel_spectrogram(audio)
         assert mel.shape[0] == GIGAAM_N_MELS
-        assert mel.shape[1] > 90
+        assert mel.shape[1] == 99
         assert mel.dtype == np.float32
 
         vocab = ["<unk>", "▁при", "вет", "▁ю", "туб", "<blk>"]

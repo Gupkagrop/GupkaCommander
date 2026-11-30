@@ -113,6 +113,8 @@ def test_mouse_shake_detector_trigger() -> None:
 
     # Резкое колебание: дельта 250px (суммарно 100 + 50 + 250 = 400px > 350px)
     monitor._on_mouse_move(400, 0)
+    assert not monitor.is_aborted()
+    monitor._on_mouse_move(145, 0)
     assert monitor.is_aborted()
     assert monitor.abort_reason == "Mouse shake detected"
 

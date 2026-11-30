@@ -9,6 +9,8 @@
 5. Вывод статистики размера дистрибутива и архива.
 """
 
+import argparse
+import hashlib
 import os
 import subprocess
 import sys
@@ -97,7 +99,7 @@ def create_portable_zip(dist_dir: Path, output_zip: Path | None = None) -> Path:
     return target_zip
 
 
-def build_executable() -> int:
+def build_executable(*, clean: bool = True) -> int:
     """
     Выполняет компиляцию проекта через PyInstaller.
 
@@ -120,8 +122,9 @@ def build_executable() -> int:
         "PyInstaller",
         str(spec_path),
         "--noconfirm",
-        "--clean",
     ]
+    if clean:
+        cmd.append("--clean")
 
     result = subprocess.run(cmd, cwd=str(project_root), env=_build_clean_env(project_root))
     if result.returncode != 0:
@@ -145,6 +148,9 @@ def build_executable() -> int:
     exe_size_mb = exe_path.stat().st_size / (1024 * 1024)
     total_size_mb = get_dir_size_mb(dist_dir)
     zip_path = create_portable_zip(dist_dir)
+    with zip_path.open("rb") as archive:
+        digest = hashlib.file_digest(archive, "sha256").hexdigest()
+    zip_path.with_suffix(".zip.sha256").write_text(f"{digest}  {zip_path.name}\n", encoding="ascii")
     zip_size_mb = zip_path.stat().st_size / (1024 * 1024)
 
     print("\n✅ Сборка успешно завершена!")
@@ -156,4 +162,6 @@ def build_executable() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(build_executable())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--incremental", action="store_true", help="Переиспользовать кэш анализа")
+    sys.exit(build_executable(clean=not parser.parse_args().incremental))

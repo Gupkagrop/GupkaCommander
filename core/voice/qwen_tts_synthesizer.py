@@ -23,7 +23,7 @@ import numpy as np
 import requests
 import sounddevice as sd  # type: ignore[import-untyped]
 
-from core.voice.voice_pipeline import SynthesizerProtocol
+from core.voice.voice_pipeline import PlaybackEvent, SynthesizerProtocol
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +109,7 @@ class QwenTTSSynthesizer:
         self._cooldown_seconds = max(0.0, float(cooldown_seconds))
         self._cooldown_until: float = 0.0
         self._circuit_lock: threading.Lock = threading.Lock()
+        self._server_lock = threading.Lock()
 
         self._fallback_synthesizer: SynthesizerProtocol | None = fallback_synthesizer
         self._output_stream_factory: Callable[..., Any] | None = (
@@ -147,11 +148,60 @@ class QwenTTSSynthesizer:
         with self._circuit_lock:
             return time.monotonic() < self._cooldown_until
 
-    def _speak_with_fallback(self, text: str) -> None:
+    def _speak_with_fallback(self, text: str, stop_event: threading.Event) -> None:
         """Мгновенно озвучивает текст через резервный PiperSynthesizer."""
-        self._backend = self.BACKEND_FALLBACK
         fallback = self._get_fallback()
-        fallback.speak(text, blocking=True)
+        if stop_event.is_set():
+            return
+        self._backend = self.BACKEND_FALLBACK
+        from core.voice.synthesizer import PiperSynthesizer
+
+        if isinstance(fallback, PiperSynthesizer) and isinstance(stop_event, PlaybackEvent):
+            fallback.speak(
+                text,
+                blocking=True,
+                on_playback_started=stop_event.report_started,
+                cancel_event=stop_event,
+            )
+        else:
+            fallback.speak(text, blocking=True)
+
+    def prepare(self) -> None:
+        """Подготавливает Piper и проверяет, что Qwen возвращает корректный WAV."""
+        from core.voice.synthesizer import PiperSynthesizer
+
+        fallback = self._get_fallback()
+        if isinstance(fallback, PiperSynthesizer):
+            fallback.prepare()
+        if not self._server_lock.acquire(blocking=False):
+            return
+        try:
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline:
+                try:
+                    if self._session.get(f"{self._base_url}/health", timeout=0.4).ok:
+                        _decode_wav_to_float32(self._request_tts_wav("Голос готов."))
+                        return
+                except requests.ConnectionError:
+                    pass
+                time.sleep(0.25)
+            raise RuntimeError("сервер озвучивания ещё не готов")
+        except Exception as exc:
+            self._activate_fallback(exc)
+        finally:
+            self._server_lock.release()
+
+    def _activate_fallback(self, error: Exception) -> None:
+        """Открывает circuit breaker и записывает причину перехода на Piper."""
+        if self._cooldown_seconds > 0.0:
+            with self._circuit_lock:
+                self._cooldown_until = time.monotonic() + self._cooldown_seconds
+        logger.warning(
+            "Qwen3-TTS (%s) недоступен (%s). Откат на PiperSynthesizer (cooldown=%.1f с).",
+            self._base_url,
+            error,
+            self._cooldown_seconds,
+        )
 
     def _get_fallback(self) -> SynthesizerProtocol:
         """Лениво инициализирует и возвращает резервный PiperSynthesizer."""
@@ -264,9 +314,11 @@ class QwenTTSSynthesizer:
             producer.join(timeout=0.3)
         self._producer_thread = None
 
-    def _begin_session(self) -> tuple[int, threading.Event]:
+    def _begin_session(
+        self, on_playback_started: Callable[[], None] | None = None
+    ) -> tuple[int, threading.Event]:
         """Создает изолированную сессию воспроизведения с локальным событием остановки."""
-        session_stop = threading.Event()
+        session_stop = PlaybackEvent(on_playback_started)
         with self._stream_lock:
             self._session_id += 1
             self._stop_event = session_stop
@@ -280,7 +332,13 @@ class QwenTTSSynthesizer:
                 self._is_speaking = False
                 self._current_stream = None
 
-    def speak(self, text: str, blocking: bool = False) -> None:
+    def speak(
+        self,
+        text: str,
+        blocking: bool = False,
+        *,
+        on_playback_started: Callable[[], None] | None = None,
+    ) -> None:
         """Синтезирует и произносит заданный текст.
 
         Args:
@@ -294,7 +352,7 @@ class QwenTTSSynthesizer:
         if self.is_speaking():
             self.stop()
 
-        session_id, session_stop = self._begin_session()
+        session_id, session_stop = self._begin_session(on_playback_started)
 
         if blocking:
             self._run_playback(clean_text, session_id=session_id, stop_event=session_stop)
@@ -312,12 +370,14 @@ class QwenTTSSynthesizer:
         self,
         sentence_iterator: Iterator[str],
         blocking: bool = False,
+        *,
+        on_playback_started: Callable[[], None] | None = None,
     ) -> None:
         """Последовательный потоковый синтез и воспроизведение предложений из итератора."""
         if self.is_speaking():
             self.stop()
 
-        session_id, session_stop = self._begin_session()
+        session_id, session_stop = self._begin_session(on_playback_started)
         sentence_queue: queue.Queue[str | None] = queue.Queue()
         self._sentence_queue = sentence_queue
         producer_done = threading.Event()
@@ -337,6 +397,7 @@ class QwenTTSSynthesizer:
                 sentence_queue.put(None)
 
         def _consumer() -> None:
+            use_qwen = True
             try:
                 while not session_stop.is_set():
                     try:
@@ -351,7 +412,9 @@ class QwenTTSSynthesizer:
 
                     clean_text = item.strip()
                     if clean_text and not session_stop.is_set():
-                        self._play_sentence(clean_text, stop_event=session_stop)
+                        use_qwen = self._play_sentence(
+                            clean_text, stop_event=session_stop, use_qwen=use_qwen
+                        )
             finally:
                 self._finish_session(session_id)
 
@@ -385,19 +448,19 @@ class QwenTTSSynthesizer:
         finally:
             self._finish_session(session_id)
 
-    def _play_sentence(self, text: str, stop_event: threading.Event) -> None:
-        """Синтезирует через /tts, при сбое включает circuit breaker и откат на Piper."""
+    def _play_sentence(self, text: str, stop_event: threading.Event, use_qwen: bool = True) -> bool:
+        """Возвращает разрешение на использование Qwen для оставшихся фраз сессии."""
         if stop_event.is_set():
-            return
+            return False
 
-        if self.is_in_cooldown:
-            self._speak_with_fallback(text)
-            return
+        if not use_qwen or self.is_in_cooldown or not self._server_lock.acquire(blocking=False):
+            self._speak_with_fallback(text, stop_event)
+            return False
 
         try:
             wav_bytes = self._request_tts_wav(text)
             if stop_event.is_set():
-                return
+                return False
             with self._circuit_lock:
                 self._cooldown_until = 0.0
             audio, sample_rate, channels = _decode_wav_to_float32(wav_bytes)
@@ -405,19 +468,15 @@ class QwenTTSSynthesizer:
                 raise RuntimeError("Аудиоустройство вывода (sounddevice) недоступно.")
             self._backend = self.BACKEND_QWEN_TTS
             self._play_pcm(audio, sample_rate, channels, stop_event)
+            return True
         except Exception as exc:
             if stop_event.is_set():
-                return
-            if self._cooldown_seconds > 0.0:
-                with self._circuit_lock:
-                    self._cooldown_until = time.monotonic() + self._cooldown_seconds
-            logger.warning(
-                "Qwen3-TTS (%s) недоступен (%s). Откат на PiperSynthesizer (cooldown=%.1f с).",
-                self._base_url,
-                exc,
-                self._cooldown_seconds,
-            )
-            self._speak_with_fallback(text)
+                return False
+            self._activate_fallback(exc)
+        finally:
+            self._server_lock.release()
+        self._speak_with_fallback(text, stop_event)
+        return False
 
     def _play_pcm(
         self,
@@ -446,6 +505,8 @@ class QwenTTSSynthesizer:
                 block = audio[idx : idx + block_size]
                 try:
                     stream.write(block)
+                    if isinstance(stop_event, PlaybackEvent):
+                        stop_event.report_started()
                 except Exception as exc:
                     logger.debug("Исключение при записи в OutputStream QwenTTS: %s", exc)
                     break

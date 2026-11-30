@@ -282,6 +282,7 @@ class TestAppUIACascadeIntegration:
         app, mock_uia, mock_vision = app_bundle
 
         # 1. Успешный ввод через UIA
+        mock_uia.read_element_value.side_effect = ["", "admin", None]
         mock_uia.type_into_element.return_value = True
         resp_ok = app.execute_command("введи в поле Логин текст admin")
         mock_uia.type_into_element.assert_called_once_with("Логин", "admin", window_title=None)
@@ -293,8 +294,8 @@ class TestAppUIACascadeIntegration:
         mock_uia.type_into_element.return_value = False
         resp_fallback = app.execute_command("введи в поле Пароль текст secret")
         mock_uia.type_into_element.assert_called_once_with("Пароль", "secret", window_title=None)
-        mock_vision.type_text.assert_called_once_with("secret")
-        assert "secret" in resp_fallback
+        mock_vision.type_text.assert_not_called()
+        assert "Пароль" in resp_fallback and "недоступно" in resp_fallback
 
     def test_uia_toggle_state_handling(
         self, app_bundle: tuple[GupkaCommanderApp, MagicMock, MagicMock]

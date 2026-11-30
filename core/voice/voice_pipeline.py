@@ -9,6 +9,7 @@ from __future__ import annotations
 import gc
 import json
 import logging
+import math
 import threading
 import time
 from collections.abc import Callable
@@ -37,6 +38,8 @@ class _EngineConfig:
     tts_lang: str
     speaker_ref_path: Path | None
     speaker_ref_text: str | None
+    vad_threshold: float
+    silence_duration_ms: int
 
 
 class PipelineState(StrEnum):
@@ -87,6 +90,30 @@ class SynthesizerProtocol(Protocol):
     def is_speaking(self) -> bool: ...
 
 
+class PlaybackEvent(threading.Event):
+    """Сигнал остановки с однократным уведомлением о записи аудио."""
+
+    def __init__(
+        self, on_started: Callable[[], None] | None, parent: threading.Event | None = None
+    ) -> None:
+        super().__init__()
+        self._on_started = on_started
+        self._parent = parent
+
+    def is_set(self) -> bool:
+        return super().is_set() or (self._parent is not None and self._parent.is_set())
+
+    def report_started(self) -> None:
+        """Вызывается после первой успешной записи в поток вывода."""
+        callback = self._on_started
+        self._on_started = None
+        if callback is not None and not self.is_set():
+            try:
+                callback()
+            except Exception:
+                logger.exception("Ошибка обратного вызова начала озвучивания.")
+
+
 class VoicePipeline:
     """Голосовой конвейер GupkaCommander с поддержкой Barge-In и VAD-активации."""
 
@@ -113,6 +140,7 @@ class VoicePipeline:
         speaker_ref_path: str | Path | None = None,
         speaker_ref_text: str | None = None,
         settings_path: Path | None = None,
+        vad_threshold: float = 0.5,
     ) -> None:
         """Инициализация голосового конвейера с внедрением зависимостей."""
         self._audio_capture = audio_capture
@@ -124,6 +152,7 @@ class VoicePipeline:
         self._injected_synthesizer: bool = synthesizer is not None
 
         self.silence_duration_ms = silence_duration_ms
+        self.vad_threshold = vad_threshold
         self.sample_rate = sample_rate
         self.chunk_size = chunk_size
         self._echo_guard = echo_guard
@@ -151,10 +180,12 @@ class VoicePipeline:
         self._loop_thread: threading.Thread | None = None
         self._is_muted: bool = False
 
-        # Расчет количества чанков тишины для завершения фразы
-        chunk_duration_sec = self.chunk_size / float(self.sample_rate)
-        self._silence_chunks_threshold = max(
-            1, int((self.silence_duration_ms / 1000.0) / chunk_duration_sec)
+        self._silence_chunks_threshold = self._silence_chunk_count()
+
+    def _silence_chunk_count(self) -> int:
+        """Переводит паузу в число кадров с округлением вверх."""
+        return max(
+            1, math.ceil(self.silence_duration_ms * self.sample_rate / (1000 * self.chunk_size))
         )
 
     @property
@@ -172,7 +203,13 @@ class VoicePipeline:
         if self._vad_detector is None:
             from core.voice.vad_detector import VADDetector
 
-            self._vad_detector = VADDetector()
+            self._vad_detector = VADDetector(
+                sample_rate=self.sample_rate,
+                chunk_size=self.chunk_size,
+                threshold=self.vad_threshold,
+                silence_duration_ms=self.silence_duration_ms,
+            )
+            self._apply_vad_settings()
         return self._vad_detector
 
     @classmethod
@@ -190,6 +227,8 @@ class VoicePipeline:
         kwargs.setdefault("speaker_ref_path", cfg.speaker_ref_path)
         kwargs.setdefault("speaker_ref_text", cfg.speaker_ref_text)
         kwargs.setdefault("settings_path", settings_path)
+        kwargs.setdefault("vad_threshold", cfg.vad_threshold)
+        kwargs.setdefault("silence_duration_ms", cfg.silence_duration_ms)
         return cls(**kwargs)
 
     @staticmethod
@@ -219,10 +258,12 @@ class VoicePipeline:
         tts_lang = "ru"
         raw_ref_path: object = None
         raw_ref_text: object = None
+        audio_cfg: object = None
 
         if path.is_file():
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
+                audio_cfg = data.get("audio") if isinstance(data, dict) else None
                 models_cfg = data.get("models", {}) if isinstance(data, dict) else {}
                 stt_cfg = models_cfg.get("stt", {}) if isinstance(models_cfg, dict) else {}
                 if isinstance(stt_cfg, dict) and stt_cfg.get("engine"):
@@ -244,6 +285,7 @@ class VoicePipeline:
         speaker_ref_path, speaker_ref_text = cls._resolve_default_speaker_ref(
             raw_ref_path, raw_ref_text
         )
+        threshold, silence_duration_ms = cls._read_vad_settings(audio_cfg)
         return _EngineConfig(
             stt_engine=stt_engine,
             tts_engine=tts_engine,
@@ -251,6 +293,26 @@ class VoicePipeline:
             tts_lang=tts_lang,
             speaker_ref_path=speaker_ref_path,
             speaker_ref_text=speaker_ref_text,
+            vad_threshold=threshold,
+            silence_duration_ms=silence_duration_ms,
+        )
+
+    @staticmethod
+    def _read_vad_settings(audio_cfg: object) -> tuple[float, int]:
+        """Читает порог и длительность паузы независимо друг от друга."""
+        if not isinstance(audio_cfg, dict):
+            return 0.5, 600
+        try:
+            threshold = float(audio_cfg.get("vad_threshold", 0.5))
+        except (ValueError, TypeError, OverflowError):
+            threshold = 0.5
+        try:
+            duration_ms = int(audio_cfg.get("silence_duration_ms", 600))
+        except (ValueError, TypeError, OverflowError):
+            duration_ms = 600
+        return (
+            threshold if 0.10 <= threshold <= 0.95 else 0.5,
+            duration_ms if 200 <= duration_ms <= 2000 else 600,
         )
 
     def _resolve_stt_engine(self) -> str:
@@ -289,29 +351,34 @@ class VoicePipeline:
     @property
     def synthesizer(self) -> SynthesizerProtocol:
         """Ленивая инициализация TTS-движка (Qwen3-TTS с откатом на Piper или Piper)."""
-        if self._synthesizer is None:
-            engine = self._resolve_tts_engine()
-            if engine in {"qwen3-tts", "qwen-tts", "qwen_tts"}:
-                from core.voice.qwen_tts_synthesizer import QwenTTSSynthesizer
+        with self._state_lock:
+            if self._synthesizer is None:
+                self._synthesizer = self._create_synthesizer()
+            return self._synthesizer
 
-                ref_path = self._speaker_ref_path
-                ref_text = self._speaker_ref_text
-                if ref_path is None:
-                    ref_path, ref_text = self._resolve_default_speaker_ref(None, ref_text)
-                self._synthesizer = QwenTTSSynthesizer(
-                    base_url=self._tts_base_url,
-                    lang=self._tts_lang,
-                    speaker_ref_path=ref_path,
-                    speaker_ref_text=ref_text,
-                )
-            else:
-                from core.voice.synthesizer import PiperSynthesizer
+    def _create_synthesizer(self) -> SynthesizerProtocol:
+        """Создаёт настроенный экземпляр движка без загрузки модели."""
+        engine = self._resolve_tts_engine()
+        if engine not in {"qwen3-tts", "qwen-tts", "qwen_tts"}:
+            from core.voice.synthesizer import PiperSynthesizer
 
-                self._synthesizer = PiperSynthesizer()
-        return self._synthesizer
+            return PiperSynthesizer()
+
+        from core.voice.qwen_tts_synthesizer import QwenTTSSynthesizer
+
+        ref_path = self._speaker_ref_path
+        ref_text = self._speaker_ref_text
+        if ref_path is None:
+            ref_path, ref_text = self._resolve_default_speaker_ref(None, ref_text)
+        return QwenTTSSynthesizer(
+            base_url=self._tts_base_url,
+            lang=self._tts_lang,
+            speaker_ref_path=ref_path,
+            speaker_ref_text=ref_text,
+        )
 
     def reload_engines_from_settings(self) -> None:
-        """Перечитывает движки STT/TTS из settings.json и сбрасывает ленивые инстансы."""
+        """Применяет настройки VAD и меняет экземпляры голосовых движков по необходимости."""
         cfg = self._read_engine_config(self._settings_path)
         old_synth: SynthesizerProtocol | None = None
 
@@ -332,6 +399,11 @@ class VoicePipeline:
             self._speaker_ref_path = cfg.speaker_ref_path
             self._speaker_ref_text = cfg.speaker_ref_text
 
+            self.vad_threshold = cfg.vad_threshold
+            self.silence_duration_ms = cfg.silence_duration_ms
+            self._silence_chunks_threshold = self._silence_chunk_count()
+            self._apply_vad_settings()
+
             if stt_changed and not self._injected_transcriber:
                 self._transcriber = None
             if tts_changed:
@@ -344,6 +416,16 @@ class VoicePipeline:
                 old_synth.stop()
             except Exception as exc:
                 logger.debug("Ошибка остановки прежнего синтезатора при смене настроек: %s", exc)
+
+    def _apply_vad_settings(self) -> None:
+        """Обновляет загруженный детектор без перезапуска ONNX."""
+        if self._injected_vad or self._vad_detector is None:
+            return
+        from core.voice.vad_detector import VADDetector
+
+        if isinstance(self._vad_detector, VADDetector):
+            self._vad_detector.threshold = self.vad_threshold
+            self._vad_detector.silence_duration_ms = self.silence_duration_ms
 
     def release_models(self) -> None:
         """Безопасно останавливает синтезатор и сбрасывает ссылки на модели для снятия lock-ов."""
@@ -412,10 +494,7 @@ class VoicePipeline:
         """Остановка конвейера и освобождение ресурсов."""
         self._stop_event.set()
 
-        try:
-            self.synthesizer.stop()
-        except Exception as exc:
-            logger.warning("Ошибка при остановке синтезатора: %s", exc)
+        self.stop_speaking()
 
         try:
             self.audio_capture.stop()
@@ -428,6 +507,28 @@ class VoicePipeline:
 
         self._set_state(PipelineState.IDLE)
         logger.info("Голосовой конвейер остановлен.")
+
+    def stop_speaking(self) -> None:
+        """Останавливает текущую речь без инициализации синтезатора."""
+        synth = self._synthesizer
+        if synth is not None:
+            try:
+                synth.stop()
+            except Exception as exc:
+                logger.warning("Ошибка при остановке синтезатора: %s", exc)
+        if self.state == PipelineState.SPEAKING:
+            self._set_state(PipelineState.IDLE)
+
+    def prepare_tts(self) -> None:
+        """Подготавливает выбранный голос в фоновом потоке."""
+        if self._injected_synthesizer or self._stop_event.is_set():
+            return
+        from core.voice.qwen_tts_synthesizer import QwenTTSSynthesizer
+        from core.voice.synthesizer import PiperSynthesizer
+
+        synth = self.synthesizer
+        if isinstance(synth, (PiperSynthesizer, QwenTTSSynthesizer)):
+            synth.prepare()
 
     def is_running(self) -> bool:
         """Проверка активности фонового потока конвейера."""
@@ -460,10 +561,7 @@ class VoicePipeline:
                         capture.unmute()
 
             if muted:
-                try:
-                    self.synthesizer.stop()
-                except Exception as exc:
-                    logger.debug("Ошибка остановки синтезатора при mute: %s", exc)
+                self.stop_speaking()
                 if self._state == PipelineState.LISTENING:
                     self._set_state(PipelineState.IDLE)
                 if self.on_audio_level is not None:
@@ -475,8 +573,14 @@ class VoicePipeline:
         with self._state_lock:
             return self._is_muted
 
-    def speak(self, text: str, blocking: bool = False) -> None:
-        """Воспроизведение речи через PiperSynthesizer."""
+    def speak(
+        self,
+        text: str,
+        blocking: bool = False,
+        *,
+        on_playback_started: Callable[[], None] | None = None,
+    ) -> None:
+        """Воспроизведение речи через выбранный голосовой движок."""
         if self._echo_guard:
             self._echo_guard_until = max(
                 self._echo_guard_until,
@@ -484,7 +588,17 @@ class VoicePipeline:
             )
         self._set_state(PipelineState.SPEAKING)
         try:
-            self.synthesizer.speak(text, blocking=blocking)
+            synth = self.synthesizer
+            if on_playback_started is not None:
+                from core.voice.qwen_tts_synthesizer import QwenTTSSynthesizer
+                from core.voice.synthesizer import PiperSynthesizer
+
+                if isinstance(synth, (PiperSynthesizer, QwenTTSSynthesizer)):
+                    synth.speak(text, blocking=blocking, on_playback_started=on_playback_started)
+                else:
+                    synth.speak(text, blocking=blocking)
+            else:
+                synth.speak(text, blocking=blocking)
         finally:
             if self._echo_guard:
                 self._echo_guard_until = max(
@@ -519,13 +633,10 @@ class VoicePipeline:
 
     def _handle_barge_in_if_speaking(self) -> None:
         """Немедленное прерывание воспроизведения речи при начале речи пользователя."""
-        if not self.synthesizer.is_speaking():
+        if self._synthesizer is None or not self._synthesizer.is_speaking():
             return
         logger.info("Barge-In: речь обнаружена во время синтеза. Прерываем синтезатор.")
-        try:
-            self.synthesizer.stop()
-        except Exception as exc:
-            logger.warning("Ошибка при вызове stop() у синтезатора: %s", exc)
+        self.stop_speaking()
 
     def _check_speech_end(
         self,

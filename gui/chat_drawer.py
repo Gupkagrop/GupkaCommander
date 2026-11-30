@@ -13,16 +13,19 @@ import re
 from typing import override
 
 from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
     QScrollArea,
     QSizePolicy,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
+from gui.accessibility import animations_enabled
 from gui.agent_widgets import StepCard
 from gui.theme_manager import DARK_TOKENS, ThemeTokens
 
@@ -33,9 +36,36 @@ _ROLE_TITLES: dict[str, str] = {
 }
 
 _STATUS_BADGE_TEXTS: dict[str, str] = {
-    "running": "Выполняется...",
+    "running": "Выполняется",
     "error": "Ошибка",
+    "cancelled": "Остановлено",
+    "blocked": "Не завершено",
 }
+
+
+class _StreamingText(QTextEdit):
+    """Дописанный фрагмент обновляет документ без разбора Markdown."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setReadOnly(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.document().setDocumentMargin(0)
+        self.setFixedHeight(20)
+        self.document().documentLayout().documentSizeChanged.connect(
+            self._update_height, Qt.ConnectionType.QueuedConnection
+        )
+
+    def append_text(self, text: str) -> None:
+        cursor = QTextCursor(self.document())
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        cursor.insertText(text)
+
+    def _update_height(self) -> None:
+        self.setFixedHeight(max(20, round(self.document().size().height() + 1)))
+
 
 _FENCE_RE = re.compile(r"```([a-zA-Z0-9_+#.-]*)[ \t]*\r?\n?(.*?)```", re.DOTALL)
 _UNCLOSED_FENCE_RE = re.compile(r"```([a-zA-Z0-9_+#.-]*)[ \t]*\r?\n?(.*)$", re.DOTALL)
@@ -284,6 +314,13 @@ class MessageCard(QFrame):
         self._text: str = text
         self._status: str = status.strip().lower()
         self._tokens: ThemeTokens = tokens
+        self._stream_pending: list[str] = []
+        self._stream_parts: list[str] = []
+        self._stream_view: _StreamingText | None = None
+        self._stream_timer = QTimer(self)
+        self._stream_timer.setSingleShot(True)
+        self._stream_timer.setInterval(40)
+        self._stream_timer.timeout.connect(self._flush_stream_text)
 
         self.setObjectName("messageCard")
         self.setProperty("role", self._role)
@@ -332,7 +369,10 @@ class MessageCard(QFrame):
         self._text_label.setTextFormat(Qt.TextFormat.RichText)
         self._text_label.setWordWrap(True)
         self._text_label.setOpenExternalLinks(False)
-        self._text_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._text_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+            | Qt.TextInteractionFlag.TextSelectableByKeyboard
+        )
         self._text_label.setSizePolicy(
             QSizePolicy.Policy.Preferred if self._role == "user" else QSizePolicy.Policy.Expanding,
             QSizePolicy.Policy.Preferred,
@@ -360,7 +400,17 @@ class MessageCard(QFrame):
             "font-size: 13.5px; font-weight: 400;"
         )
         self._apply_status_style()
-        self._sync_rendered_text()
+        if self._stream_view is None:
+            self._sync_rendered_text()
+        else:
+            self._style_stream_view()
+
+    def _style_stream_view(self) -> None:
+        if self._stream_view is not None:
+            self._stream_view.setStyleSheet(
+                f"background: transparent; border: none; color: {self._tokens.text}; "
+                "font-size: 13.5px;"
+            )
 
     def _apply_status_style(self) -> None:
         """Обновляет цвет точки роли, видимость и стиль бейджа статуса."""
@@ -386,7 +436,7 @@ class MessageCard(QFrame):
             )
             return
 
-        if self._status == "error":
+        if self._status in {"error", "cancelled", "blocked"}:
             self._status_label.setStyleSheet(
                 f"color: {t.danger}; background-color: {t.danger_soft}; "
                 f"border: 1px solid {t.danger_border}; border-radius: 9px; "
@@ -399,7 +449,7 @@ class MessageCard(QFrame):
 
     def get_text(self) -> str:
         """Возвращает исходный plain-text сообщения (без HTML-обёртки)."""
-        return self._text
+        return "".join((self._text, *self._stream_parts, *self._stream_pending))
 
     def get_status(self) -> str:
         """Возвращает текущий статус карточки."""
@@ -413,8 +463,44 @@ class MessageCard(QFrame):
             text: Новый текст сообщения в формате plain-text / Markdown.
         """
         self._text = text
+        self._clear_stream()
         self._sync_rendered_text()
         self.content_resized.emit()
+
+    def append_stream_text(self, text: str) -> None:
+        """Принимает фрагмент и группирует перерисовки с интервалом 40 мс."""
+        if not text or self._status != "running":
+            return
+        self._stream_pending.append(text)
+        if not self._stream_timer.isActive():
+            self._stream_timer.start()
+
+    def _flush_stream_text(self) -> None:
+        if not self._stream_pending:
+            return
+        text = "".join(self._stream_pending)
+        self._stream_pending.clear()
+        if self._stream_view is None:
+            self._stream_view = _StreamingText(self)
+            layout = self.layout()
+            if layout is not None:
+                layout.addWidget(self._stream_view)
+            self._style_stream_view()
+            self._text_label.hide()
+            self._stream_view.append_text(self._text)
+        self._stream_view.append_text(text)
+        self._stream_parts.append(text)
+        self.content_resized.emit()
+
+    def _clear_stream(self) -> None:
+        self._stream_timer.stop()
+        self._stream_parts.clear()
+        self._stream_pending.clear()
+        if self._stream_view is not None:
+            self._stream_view.hide()
+            self._stream_view.deleteLater()
+            self._stream_view = None
+        self._text_label.show()
 
     def set_status(self, status: str) -> None:
         """
@@ -424,6 +510,8 @@ class MessageCard(QFrame):
             status: Новый статус выполнения.
         """
         self._status = status.strip().lower()
+        if self._status != "running" and (self._stream_pending or self._stream_view is not None):
+            self.set_text(self.get_text())
         self._apply_status_style()
 
 
@@ -456,6 +544,9 @@ class ChatDrawer(QWidget):
         self._step_cards: list[StepCard] = []
         self._rows: list[QWidget] = []
         self._auto_scroll_pending: bool = False
+        self._scroll_timer = QTimer(self)
+        self._scroll_timer.setSingleShot(True)
+        self._scroll_timer.timeout.connect(self._scroll_to_bottom)
 
         self.setObjectName("chatDrawer")
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -496,6 +587,7 @@ class ChatDrawer(QWidget):
         vbar = self._scroll_area.verticalScrollBar()
         if vbar is not None:
             vbar.rangeChanged.connect(self._on_scroll_range_changed)
+        self._scroll_area.setAccessibleName("История диалога и действий")
         root_layout.addWidget(self._scroll_area)
 
     def apply_theme(self, tokens: ThemeTokens) -> None:
@@ -537,10 +629,14 @@ class ChatDrawer(QWidget):
         """Минимальный размер панели следует текущей высоте раскрытия."""
         return self.sizeHint()
 
-    def _schedule_scroll_to_bottom(self, delay_ms: int = 25) -> None:
+    def _schedule_scroll_to_bottom(self, delay_ms: int = 25, *, force: bool = False) -> None:
         """Планирует надёжную отложенную прокрутку к нижней границе истории."""
+        bar = self._scroll_area.verticalScrollBar()
+        if not force and not self._auto_scroll_pending and bar.maximum() - bar.value() > 24:
+            return
         self._auto_scroll_pending = True
-        QTimer.singleShot(delay_ms, self._scroll_to_bottom)
+        if not self._scroll_timer.isActive():
+            self._scroll_timer.start(delay_ms)
 
     def _scroll_to_bottom(self) -> None:
         """Прокручивает область истории строго до конца с учётом нижнего отступа."""
@@ -562,7 +658,7 @@ class ChatDrawer(QWidget):
     def _on_animation_finished(self) -> None:
         """После завершения анимации раскрытия гарантированно докручивает до конца."""
         if self._expanded:
-            self._schedule_scroll_to_bottom(25)
+            self._schedule_scroll_to_bottom(25, force=True)
 
     def _insert_row_widget(self, row_widget: QWidget) -> None:
         """Добавляет строку с карточкой в конец ленты и планирует автопрокрутку."""
@@ -696,12 +792,15 @@ class ChatDrawer(QWidget):
         end_val = self._target_height if self._expanded else 0
 
         self._animation.stop()
-        self._animation.setStartValue(start_val)
-        self._animation.setEndValue(end_val)
-        self._animation.start()
+        if animations_enabled():
+            self._animation.setStartValue(start_val)
+            self._animation.setEndValue(end_val)
+            self._animation.start()
+        else:
+            self.setMaximumHeight(end_val)
         self.expanded_changed.emit(self._expanded)
 
         if self._expanded:
-            self._schedule_scroll_to_bottom(25)
+            self._schedule_scroll_to_bottom(25, force=True)
 
         return self._expanded

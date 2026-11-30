@@ -18,7 +18,7 @@ import socket
 import threading
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import requests
@@ -443,31 +443,14 @@ class TestReActEngineIntegration:
             '[0]<input placeholder="Введите запрос" />\n[1]<button>Найти</button>'
         )
         summary_mock.state_hash = "hash_step_1"
-        bridge.get_page_summary.side_effect = [
-            summary_mock,
-            summary_mock,
-            MagicMock(
-                url="https://www.youtube.com/watch?v=1",
-                title="LoFi Mix",
-                elements_count=1,
-                manifest="[0]<button>Pause</button>",
-                state_hash="hash_step_2",
-            ),
-            MagicMock(
-                url="https://www.youtube.com/watch?v=1",
-                title="LoFi Mix",
-                elements_count=1,
-                manifest="[0]<button>Pause</button>",
-                state_hash="hash_step_3",
-            ),
-            MagicMock(
-                url="https://www.youtube.com/watch?v=1",
-                title="LoFi Mix",
-                elements_count=1,
-                manifest="[0]<button>Pause</button>",
-                state_hash="hash_step_3",
-            ),
-        ]
+        playing = MagicMock(
+            url="https://www.youtube.com/watch?v=1",
+            title="LoFi Mix",
+            elements_count=1,
+            manifest="[0]<button>Pause</button>",
+            state_hash="playing",
+        )
+        bridge.get_page_summary.side_effect = [summary_mock] * 5 + [playing] * 2
         bridge.type_text.return_value = True
         bridge.click_element.return_value = True
 
@@ -480,13 +463,14 @@ class TestReActEngineIntegration:
                     "tool": "browser_type",
                     "parameters": {"index": 0, "text": "lofi mix", "press_enter": False},
                 },
-                {"tool": "browser_click", "parameters": {"index": 1}},
             ],
+            [{"tool": "browser_click", "parameters": {"index": 1}}],
             [
                 {
                     "tool": "finish_task",
                     "parameters": {
                         "summary": "<think>готово</think>Включил музыку на YouTube.",
+                        "evidence": "<button>Pause</button>",
                         "success": True,
                     },
                 }
@@ -516,20 +500,25 @@ class TestReActEngineIntegration:
         )
 
         events: list[AgentStepEvent] = []
-        summary = engine.run("Включи прикольную музыку на ютуб", on_step_event=events.append)
+        with (
+            patch.object(engine.step_verifier, "foreground_id", return_value=10),
+            patch.object(engine.step_verifier, "browser_is_active", return_value=True),
+        ):
+            summary = engine.run("Включи прикольную музыку на ютуб", on_step_event=events.append)
 
         assert summary == "Включил музыку на YouTube."
         assert "<think>" not in summary
         assert engine.last_result is not None
         assert engine.last_result.success is True
-        assert engine.last_result.steps_executed == 3
+        assert engine.last_result.steps_executed == 2
+        assert engine.last_result.evidence.kind == "dom"
         assert any(ev.engine == "CDP" and ev.status == "done" for ev in events)
         assert any(ev.engine == "LLM" for ev in events)
 
         recalled = memory.recall_episodes("музыку на ютуб", limit=3)
         assert len(recalled) == 1
         assert recalled[0]["success"] is True
-        assert len(recalled[0]["steps"]) == 3
+        assert len(recalled[0]["steps"]) == 2
         memory.close()
 
     def test_react_escalates_to_som_vision_on_loop_and_aborts_on_esc(self) -> None:
@@ -675,7 +664,7 @@ class TestReActEngineIntegration:
         )
 
         res = engine.run_task("Открой Antigravity и создай новый проект")
-        assert res.success is True
+        assert res.status == "blocked" and res.evidence is None
         assert seen_images[0] is not None
         assert som.last_lookup == {}
         vision.click_at.assert_not_called()
@@ -739,6 +728,6 @@ class TestReActEngineIntegration:
             max_steps=2,
         )
         res = engine.run_task("Сверни окно редактора")
-        assert res.success is True
+        assert res.status == "blocked" and res.evidence is None
         assert len(som.last_lookup) == 2
         assert som.last_lookup[1].name == "Свернуть"

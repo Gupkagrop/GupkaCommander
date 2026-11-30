@@ -21,6 +21,8 @@ import numpy as np
 import sounddevice as sd  # type: ignore[import-untyped]
 import win32com.client  # type: ignore[import-untyped]
 
+from core.voice.voice_pipeline import PlaybackEvent
+
 try:
     import pythoncom  # type: ignore[import-untyped]
 except ImportError:
@@ -200,6 +202,12 @@ class PiperSynthesizer:
             logger.info("PiperSynthesizer инициализирован в режиме заглушки (mock).")
             return True
 
+    def prepare(self) -> None:
+        """Предварительно загружает Piper ONNX, когда файл модели доступен."""
+        with self._init_lock:
+            if not self._is_initialized and self._try_init_piper():
+                self._is_initialized = True
+
     def _try_init_piper(self) -> bool:
         """Попытка загрузки ONNX модели Piper."""
         has_factory = self._voice_factory is not None
@@ -311,9 +319,13 @@ class PiperSynthesizer:
             p.join(timeout=0.3)
         self._producer_thread = None
 
-    def _begin_session(self) -> tuple[int, threading.Event]:
+    def _begin_session(
+        self,
+        on_playback_started: Callable[[], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[int, threading.Event]:
         """Создает изолированную сессию воспроизведения с собственным событием остановки."""
-        session_stop = threading.Event()
+        session_stop = PlaybackEvent(on_playback_started, parent=cancel_event)
         with self._stream_lock:
             self._session_id += 1
             self._stop_event = session_stop
@@ -327,7 +339,14 @@ class PiperSynthesizer:
                 self._is_speaking = False
                 self._current_stream = None
 
-    def speak(self, text: str, blocking: bool = False) -> None:
+    def speak(
+        self,
+        text: str,
+        blocking: bool = False,
+        *,
+        on_playback_started: Callable[[], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         """Произносит заданный текст.
 
         Args:
@@ -335,17 +354,14 @@ class PiperSynthesizer:
             blocking: Ожидать ли окончания воспроизведения перед возвратом управления.
         """
         clean_text = text.strip() if text else ""
-        if not clean_text:
+        if not clean_text or (cancel_event is not None and cancel_event.is_set()):
             return
 
         # Если уже что-то воспроизводится — прерываем предыдущую фразу
         if self.is_speaking():
             self.stop()
 
-        if not self.is_initialized:
-            self.initialize()
-
-        session_id, session_stop = self._begin_session()
+        session_id, session_stop = self._begin_session(on_playback_started, cancel_event)
 
         if blocking:
             self._run_playback(clean_text, session_id=session_id, stop_event=session_stop)
@@ -363,6 +379,8 @@ class PiperSynthesizer:
         self,
         sentence_iterator: Iterator[str],
         blocking: bool = False,
+        *,
+        on_playback_started: Callable[[], None] | None = None,
     ) -> None:
         """Последовательный потоковый синтез и воспроизведение предложений из итератора.
 
@@ -374,10 +392,7 @@ class PiperSynthesizer:
         if self.is_speaking():
             self.stop()
 
-        if not self.is_initialized:
-            self.initialize()
-
-        session_id, session_stop = self._begin_session()
+        session_id, session_stop = self._begin_session(on_playback_started)
         sentence_queue: queue.Queue[str | None] = queue.Queue()
         self._sentence_queue = sentence_queue
         producer_done = threading.Event()
@@ -444,6 +459,13 @@ class PiperSynthesizer:
     def _play_sentence(self, text: str, stop_event: threading.Event | None = None) -> None:
         """Синтез и вывод одного предложения в активный бэкенд."""
         active_stop = stop_event or self._stop_event
+        if active_stop.is_set():
+            return
+        if not self.is_initialized:
+            with _com_initialized():
+                self.initialize()
+        if active_stop.is_set():
+            return
         if self._backend == self.BACKEND_PIPER:
             self._play_piper(text, stop_event=active_stop)
         elif self._backend == self.BACKEND_SAPI:
@@ -489,6 +511,8 @@ class PiperSynthesizer:
             samplerate=sample_rate, channels=1, dtype="float32"
         ) as stream:
             with self._stream_lock:
+                if active_stop.is_set():
+                    return
                 self._current_stream = stream
 
             for chunk in chunk_iter:
@@ -532,6 +556,8 @@ class PiperSynthesizer:
             block = audio_data[i : i + block_size]
             try:
                 stream.write(block)
+                if isinstance(active_stop, PlaybackEvent):
+                    active_stop.report_started()
             except Exception as exc:
                 logger.debug("Исключение при stream.write: %s", exc)
                 return True

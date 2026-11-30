@@ -18,6 +18,7 @@ from PySide6.QtGui import (
     QEnterEvent,
     QIcon,
     QKeyEvent,
+    QKeySequence,
     QLinearGradient,
     QMouseEvent,
     QPainter,
@@ -25,6 +26,7 @@ from PySide6.QtGui import (
     QPaintEvent,
     QPen,
     QRadialGradient,
+    QShortcut,
     QShowEvent,
 )
 from PySide6.QtWidgets import (
@@ -39,6 +41,7 @@ from PySide6.QtWidgets import (
 
 from core.paths import get_icon_path
 from core.voice.voice_pipeline import PipelineState
+from gui.accessibility import animations_enabled
 from gui.agent_widgets import AgentMiniBar, ContextChipBar, StepCard
 from gui.chat_drawer import ChatDrawer, MessageCard
 from gui.dock_manager import (
@@ -149,6 +152,11 @@ def _spotlight_controls_qss(tokens: ThemeTokens) -> str:
     QPushButton#actionIconBtn:pressed {{
         background-color: {pressed_bg};
         border: 1px solid {tokens.border};
+    }}
+
+    QPushButton#toggleDrawerBtn:focus,
+    QPushButton#actionIconBtn:focus {{
+        border-color: {tokens.accent};
     }}
 
     QPushButton#actionIconBtn[muted="true"] {{
@@ -498,6 +506,8 @@ class SpotlightBar(QWidget):
         self._manually_dragged: bool = False
         self._snap_on_drag_release: bool = bool(snap_on_drag_release)
         self._display_mode: DisplayMode = DisplayMode.FULL_DECK
+        self._task_panel_active = False
+        self._return_focus_hwnd = 0
         self._target_monitor: str = str(target_monitor).strip().lower() or "auto"
         self._backdrop_type: BackdropType = self._coerce_backdrop(backdrop_type)
         self.icon_path: Path = Path(icon_path) if icon_path is not None else get_icon_path()
@@ -641,7 +651,7 @@ class SpotlightBar(QWidget):
         self._agent_mini_bar.setFixedHeight(48)
         self._agent_mini_bar.abort_requested.connect(self.abort_requested.emit)
         self._agent_mini_bar.hide()
-        self._container_layout.addWidget(self._agent_mini_bar)
+        self._container_layout.insertWidget(0, self._agent_mini_bar)
 
         self._collapsed_pill = CollapsedEdgePill(self._container, tokens=tokens)
         self._collapsed_pill.clicked.connect(lambda: self.set_display_mode(DisplayMode.FULL_DECK))
@@ -672,6 +682,14 @@ class SpotlightBar(QWidget):
         self._chat_drawer.expanded_changed.connect(self._on_drawer_expanded_changed)
         self._chat_drawer._animation.valueChanged.connect(self._on_drawer_animation_step)
         self._chat_drawer._animation.finished.connect(self._on_drawer_animation_step)
+        self._history_shortcut = QShortcut(QKeySequence("Ctrl+H"), deck)
+        self._history_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._history_shortcut.activated.connect(self._on_toggle_drawer_clicked)
+        self._quick_result = QLabel(deck)
+        self._quick_result.setObjectName("quickCommandResult")
+        self._quick_result.setTextFormat(Qt.TextFormat.PlainText)
+        self._quick_result.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._quick_result.hide()
         return deck
 
     def _build_input_row(self, parent: QWidget, tokens: ThemeTokens) -> QWidget:
@@ -689,7 +707,8 @@ class SpotlightBar(QWidget):
 
         self._search_input = QLineEdit(input_row)
         self._search_input.setObjectName("searchInput")
-        self._search_input.setPlaceholderText("Спросите Губку или введите команду...")
+        self._search_input.setAccessibleName("Команда или вопрос")
+        self._search_input.setPlaceholderText("Команда или вопрос")
         self._search_input.returnPressed.connect(self._on_enter_pressed)
         self._input_row_layout.addWidget(self._search_input, stretch=1)
 
@@ -702,18 +721,21 @@ class SpotlightBar(QWidget):
 
         self._mic_btn = VectorIconButton("mic", input_row, tokens=tokens)
         self._mic_btn.setObjectName("actionIconBtn")
+        self._mic_btn.setAccessibleName("Отключить микрофон")
         self._mic_btn.setToolTip("Отключить / включить микрофон")
         self._mic_btn.clicked.connect(self._on_mic_btn_clicked)
         self._input_row_layout.addWidget(self._mic_btn)
 
         self._toggle_drawer_btn = VectorIconButton("drawer", input_row, tokens=tokens)
         self._toggle_drawer_btn.setObjectName("toggleDrawerBtn")
-        self._toggle_drawer_btn.setToolTip("Показать или скрыть историю диалога")
+        self._toggle_drawer_btn.setAccessibleName("Показать историю")
+        self._toggle_drawer_btn.setToolTip("Показать или скрыть историю диалога (Ctrl+H)")
         self._toggle_drawer_btn.clicked.connect(self._on_toggle_drawer_clicked)
         self._input_row_layout.addWidget(self._toggle_drawer_btn)
 
         self._settings_btn = VectorIconButton("settings", input_row, tokens=tokens)
         self._settings_btn.setObjectName("actionIconBtn")
+        self._settings_btn.setAccessibleName("Настройки")
         self._settings_btn.setToolTip("Открыть настройки")
         self._settings_btn.clicked.connect(self._on_settings_btn_clicked)
         self._input_row_layout.addWidget(self._settings_btn)
@@ -757,6 +779,7 @@ class SpotlightBar(QWidget):
                 self._drag_strip,
                 self._chat_drawer,
                 self._drawer_divider,
+                self._quick_result,
                 self._chip_bar_wrap,
                 self._input_row,
             )
@@ -766,6 +789,7 @@ class SpotlightBar(QWidget):
             widgets = (
                 self._input_row,
                 self._chip_bar_wrap,
+                self._quick_result,
                 self._drawer_divider,
                 self._chat_drawer,
                 self._drag_strip,
@@ -796,6 +820,10 @@ class SpotlightBar(QWidget):
             + _spotlight_controls_qss(tokens)
         )
         self.setStyleSheet(qss)
+        self._quick_result.setStyleSheet(
+            f"color: {tokens.text}; background: transparent; border: none; "
+            "padding: 2px 16px 8px; font-size: 13px;"
+        )
 
         self._sponge_pore.set_tokens(tokens)
         self._drag_strip.set_tokens(tokens)
@@ -856,6 +884,9 @@ class SpotlightBar(QWidget):
         expanded = self.chat_drawer.is_expanded()
         self._drawer_divider.setVisible(expanded)
         self._toggle_drawer_btn.set_expanded_state(expanded)
+        self._toggle_drawer_btn.setAccessibleName(
+            "Скрыть историю" if expanded else "Показать историю"
+        )
 
     def _on_drawer_expanded_changed(self, _expanded: bool) -> None:
         """Обновляет оформление панели при смене состояния раскрытия ChatDrawer."""
@@ -878,6 +909,8 @@ class SpotlightBar(QWidget):
         text = self.search_input.text().strip()
         if not text:
             return
+        self._quick_result.hide()
+        self._on_drawer_animation_step()
         self.command_submitted.emit(text)
 
     def _on_mic_btn_clicked(self) -> None:
@@ -1031,14 +1064,17 @@ class SpotlightBar(QWidget):
         self._display_mode = coerced
 
         self._deck_widget.setVisible(coerced == DisplayMode.FULL_DECK)
-        self._agent_mini_bar.setVisible(coerced == DisplayMode.MINI_AGENT_BAR)
+        self._agent_mini_bar.setVisible(
+            coerced == DisplayMode.MINI_AGENT_BAR
+            or (coerced == DisplayMode.FULL_DECK and self._task_panel_active)
+        )
         self._collapsed_pill.setVisible(coerced == DisplayMode.COLLAPSED_PILL)
         if coerced == DisplayMode.MINI_AGENT_BAR:
             self._container_layout.setContentsMargins(6, 6, 6, 6)
         else:
             self._container_layout.setContentsMargins(0, 0, 0, 0)
         self._sponge_pore.set_collapsed(coerced != DisplayMode.FULL_DECK)
-        if coerced != DisplayMode.MINI_AGENT_BAR:
+        if coerced != DisplayMode.MINI_AGENT_BAR and not self._task_panel_active:
             self._agent_mini_bar.set_state(PoreState.IDLE)
 
         self.setMinimumHeight(0)
@@ -1068,6 +1104,29 @@ class SpotlightBar(QWidget):
 
         self._agent_mini_bar.set_state(PoreState.IDLE)
         self.set_display_mode(DisplayMode.FULL_DECK)
+
+    def set_task_progress(
+        self,
+        active: bool,
+        step_index: int = 0,
+        max_steps: int = 0,
+        title: str = "",
+        engine: str = "UIA",
+        *,
+        goal: str = "",
+    ) -> None:
+        """Показывает остановку, текущий этап и карточки в одном окне."""
+        changed = self._task_panel_active != active
+        self._task_panel_active = active
+        self._agent_mini_bar.set_task_context(active, goal)
+        if active:
+            self._agent_mini_bar.update_step(step_index, max_steps, title, engine)
+            self.toggle_chat_drawer(True)
+        if changed:
+            focus_stop = self._agent_mini_bar.abort_button.hasFocus()
+            self.set_display_mode(DisplayMode.FULL_DECK)
+            if focus_stop and not active:
+                self.search_input.setFocus()
 
     def update_context_chips(
         self,
@@ -1117,6 +1176,9 @@ class SpotlightBar(QWidget):
         """Обновляет состояние микрофона в кнопке, бейдже и чипе голоса без emit."""
         self._is_muted = bool(muted)
         self._mic_btn.set_muted_state(self._is_muted)
+        self._mic_btn.setAccessibleName(
+            "Включить микрофон" if self._is_muted else "Отключить микрофон"
+        )
         self._context_chip_bar.update_chip(
             "voice",
             "Без звука" if self._is_muted else "Голос",
@@ -1124,13 +1186,28 @@ class SpotlightBar(QWidget):
         )
         self._refresh_status_badge()
 
-    def add_chat_message(self, role: str, text: str, status: str = "done") -> MessageCard:
+    def add_chat_message(
+        self, role: str, text: str, status: str = "done", *, expand: bool = True
+    ) -> MessageCard:
         """Добавляет карточку сообщения в ChatDrawer и автоматически раскрывает его."""
         card = self.chat_drawer.add_message(role=role, text=text, status=status)
-        if not self.chat_drawer.is_expanded():
+        if expand and not self.chat_drawer.is_expanded():
             self.chat_drawer.toggle(expand=True)
         self._sync_drawer_chrome()
         return card
+
+    def show_quick_result(self, text: str) -> None:
+        """Показывает компактный итог и оставляет полный текст в подсказке."""
+        clean = " ".join(text.split())
+        self._quick_result.setToolTip(clean)
+        label_width = max(0, self._container.width() - 32)
+        self._quick_result.setText(
+            self._quick_result.fontMetrics().elidedText(
+                clean, Qt.TextElideMode.ElideRight, label_width
+            )
+        )
+        self._quick_result.setVisible(bool(clean))
+        self._on_drawer_animation_step()
 
     def add_step_card(
         self,
@@ -1188,6 +1265,12 @@ class SpotlightBar(QWidget):
 
     def show_bar(self) -> None:
         """Отображает панель, применяет DWM-размытие и переводит фокус в строку ввода."""
+        if not self.isVisible():
+            self._remember_window_focus()
+            self.center_on_screen()
+        reduced_motion = not animations_enabled()
+        self._sponge_pore.set_reduced_motion(reduced_motion)
+        self._agent_mini_bar.pore_widget.set_reduced_motion(reduced_motion)
         self.show()
         self._apply_backdrop()
         self.raise_()
@@ -1198,8 +1281,31 @@ class SpotlightBar(QWidget):
 
     def hide_bar(self) -> None:
         """Скрывает плавающую панель."""
+        should_restore_focus = self.isActiveWindow()
         self.hide()
+        if should_restore_focus:
+            self.restore_target_focus()
         self.visibility_changed.emit(False)
+
+    def _remember_window_focus(self) -> None:
+        try:
+            import win32gui  # type: ignore[import-untyped]
+
+            self._return_focus_hwnd = int(win32gui.GetForegroundWindow())
+        except Exception:
+            self._return_focus_hwnd = 0
+
+    def restore_target_focus(self) -> None:
+        """Возвращает фокус окну, из которого была вызвана панель."""
+        if not self._return_focus_hwnd:
+            return
+        try:
+            import win32gui
+
+            if win32gui.IsWindow(self._return_focus_hwnd):
+                win32gui.SetForegroundWindow(self._return_focus_hwnd)
+        except Exception:
+            pass
 
     def toggle_visibility(self) -> None:
         """Переключает видимость окна SpotlightBar."""
@@ -1384,7 +1490,7 @@ class SpotlightBar(QWidget):
     def keyPressEvent(self, event: QKeyEvent) -> None:
         """В режиме агента Esc прерывает работу (abort_requested), иначе скрывает панель."""
         if event.key() == Qt.Key.Key_Escape:
-            if self._display_mode == DisplayMode.MINI_AGENT_BAR:
+            if self._display_mode == DisplayMode.MINI_AGENT_BAR or self._task_panel_active:
                 self.abort_requested.emit()
             else:
                 self.hide_bar()

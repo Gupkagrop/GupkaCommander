@@ -310,6 +310,19 @@ class TestUIAutomationManagerUnit:
         found = manager.find_window("НесуществующееОкно12345")
         assert found is None
 
+    def test_named_click_cannot_use_window_with_similar_title(
+        self, mock_tree: tuple[Any, Any, Any]
+    ) -> None:
+        """При отсутствии указанного окна кнопка в похожем окне не вызывается."""
+        mock_auto, window, button = mock_tree
+        window.Name = "Блокнот — Вторая копия"
+        manager = UIAutomationManager(auto_module=mock_auto)
+
+        assert manager.find_window("Блокнот") is window
+        assert manager.find_window("Блокнот", fuzzy=False) is None
+        assert not manager.click_element("Сохранить", window_title="Блокнот")
+        assert not button.GetPattern(MockPatternId.InvokePattern).invoked
+
     def test_click_element_invoke_pattern(self, mock_tree: tuple[Any, Any, Any]) -> None:
         """Успешный клик по кнопке через паттерн InvokePattern."""
         mock_auto, window, button = mock_tree

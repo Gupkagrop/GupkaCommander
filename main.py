@@ -21,26 +21,31 @@ import subprocess
 import sys
 import threading
 from collections.abc import Callable, Iterator
+from contextlib import nullcontext
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QObject, Qt, QThread, Signal
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
+from uiautomation import UIAutomationInitializerInThread
 
 from core.agent.react_loop import AgentStepEvent, ReActEngine
 from core.agent.step_verifier import StepVerifier
 from core.agent.tool_registry import ToolRegistry
-from core.app_finder import AppFinder
+from core.app_finder import AppFinder, AppInfo
 from core.brain.llama_manager import LlamaServerManager
 from core.brain.llm_client import DEFAULT_CHAT_SYSTEM_PROMPT, LocalLLMClient
+from core.brain.model_lifecycle import ModelLifecycle, ModelState
 from core.browser.cdp_bridge import BrowserCDPBridge
 from core.failsafe import FailSafeMonitor, get_failsafe_monitor
 from core.memory import MemoryManager
 from core.os_controller import DangerousCommandError, OSController
 from core.paths import get_config_path, get_database_path, get_icon_path, get_logs_dir
 from core.routing.intent_router import ExecutionTier, Intent, IntentRouter, RouteResult
+from core.routing.jev import suggest_application
+from core.task_trace import TaskTrace
 from core.uia import UIAutomationManager
 from core.vision.screen_capture import ScreenCapture
 from core.vision.som_annotator import SoMAnnotator
@@ -105,6 +110,8 @@ class VoiceBridge(QObject):
     stream_card_started = Signal()
     stream_chunk_received = Signal(str)
     stream_card_finished = Signal(str)
+    quick_result = Signal(str)
+    compact_history = Signal(str, str, str)
     agent_step_received = Signal(object)
     agent_progress_changed = Signal(bool, int, int, str, str)
     context_chips_refresh_requested = Signal()
@@ -127,7 +134,8 @@ class CommandWorker(QThread):
 
     def run(self) -> None:
         """Выполняет команду в фоновом потоке и отправляет итоговый ответ сигналом."""
-        result = self._runner(self._command_text)
+        with UIAutomationInitializerInThread():
+            result = self._runner(self._command_text)
         self.command_completed.emit(result)
 
 
@@ -218,6 +226,18 @@ class GupkaCommanderApp(QObject):
             db_path=get_database_path("memory.db")
         )
         self.llama_manager = llama_manager or LlamaServerManager()
+        self.model_lifecycle = (
+            ModelLifecycle(self.llama_manager)
+            if enable_llm_autostart
+            and llama_manager is None
+            and llm_client is None
+            and self.llm_client.api_base == "http://127.0.0.1:8080/v1"
+            else None
+        )
+        self._task_trace: TaskTrace | None = None
+        self._pending_apps: list[AppInfo] = []
+        self._compact_task = False
+        self._task_goal = ""
         self.browser_bridge = browser_bridge or BrowserCDPBridge()
         self.som_annotator = som_annotator or SoMAnnotator()
         self.tool_registry: ToolRegistry | None = tool_registry
@@ -238,6 +258,10 @@ class GupkaCommanderApp(QObject):
         self._voice_was_running_before_delete: bool = False
         self._execution_lock: threading.Lock = threading.Lock()
         self.voice_bridge = VoiceBridge()
+        self._abort_timer = QTimer(self)
+        self._abort_timer.setInterval(40)
+        self._abort_timer.timeout.connect(self._stop_aborted_audio)
+        self._abort_audio_handled = False
 
         # 3. Голосовой конвейер (с подавлением акустического эха при воспроизведении TTS)
         self.enable_voice = enable_voice
@@ -369,6 +393,12 @@ class GupkaCommanderApp(QObject):
         self.voice_bridge.agent_progress_changed.connect(self._ui_on_agent_progress)
         self.voice_bridge.context_chips_refresh_requested.connect(self._refresh_context_chips)
 
+        if isinstance(self.spotlight_bar, SpotlightBar):
+            self.voice_bridge.quick_result.connect(self.spotlight_bar.show_quick_result)
+            self.voice_bridge.compact_history.connect(self._ui_compact_history)
+        if hasattr(self.tray_manager, "release_vram_triggered"):
+            self.tray_manager.release_vram_triggered.connect(self._release_vram)
+
         # SpotlightBar -> Выполнение команд и быстрые действия панели
         self.spotlight_bar.command_submitted.connect(self._handle_submitted_command)
         if hasattr(self.spotlight_bar, "abort_requested"):
@@ -394,6 +424,12 @@ class GupkaCommanderApp(QObject):
 
         # Корректное завершение при закрытии приложения
         self._app.aboutToQuit.connect(self.shutdown)
+
+    def _release_vram(self) -> None:
+        if self.model_lifecycle and self.model_lifecycle.release_idle():
+            self.voice_bridge.quick_result.emit("Выгружаю локальную модель")
+        else:
+            self.voice_bridge.quick_result.emit("Модель занята или уже выгружена")
 
     def _on_ui_audio_level(self, level: float) -> None:
         """Передаёт амплитуду микрофона в SpotlightBar (SpongePore + Waveform) или mock."""
@@ -547,8 +583,15 @@ class GupkaCommanderApp(QObject):
         """Кнопка «Esc · Стоп» в AgentMiniBar: экстренно прерывает автономного агента."""
         try:
             self.failsafe_monitor.trigger_abort("UI stop button")
+            self._stop_aborted_audio()
         except Exception as exc:
             logger.warning("Не удалось инициировать прерывание из UI: %s", exc)
+
+    def _stop_aborted_audio(self) -> None:
+        interrupted = self.failsafe_monitor.is_interrupted() is True
+        if interrupted and not self._abort_audio_handled:
+            self.voice_pipeline.stop_speaking()
+        self._abort_audio_handled = interrupted
 
     def _ui_on_agent_step(self, event: object) -> None:
         """Слот главного потока: отображает StepCard шага ReAct в ChatDrawer."""
@@ -581,7 +624,12 @@ class GupkaCommanderApp(QObject):
         if not hasattr(self.spotlight_bar, "set_agent_progress"):
             return
         try:
-            self.spotlight_bar.set_agent_progress(active, step_index, max_steps, title, engine)
+            if type(self.spotlight_bar) is SpotlightBar and self._async_execution:
+                self.spotlight_bar.set_task_progress(
+                    active, step_index, max_steps, title, engine, goal=self._task_goal
+                )
+            else:
+                self.spotlight_bar.set_agent_progress(active, step_index, max_steps, title, engine)
         except Exception as exc:
             logger.debug("Ошибка обновления AgentMiniBar: %s", exc)
 
@@ -617,12 +665,20 @@ class GupkaCommanderApp(QObject):
         """Слот главного потока Qt для добавления карточки сообщения в ChatDrawer."""
         self.spotlight_bar.add_chat_message(role, text, status=status)
 
+    def _ui_compact_history(self, role: str, text: str, status: str) -> None:
+        self.spotlight_bar.add_chat_message(role, text, status=status, expand=False)
+        if role == "assistant":
+            self.spotlight_bar.show_quick_result(text)
+
     def _ui_clear_input(self) -> None:
         """Слот главного потока Qt для очистки поля ввода SpotlightBar."""
         self.spotlight_bar.clear_input()
 
     def _emit_chat_message(self, role: str, text: str, status: str = "done") -> None:
         """Потокобезопасное добавление сообщения в ChatDrawer."""
+        if self._compact_task and type(self.spotlight_bar) is SpotlightBar:
+            self.voice_bridge.compact_history.emit(role, text, status)
+            return
         if self._is_gui_thread():
             self.spotlight_bar.add_chat_message(role, text, status=status)
             return
@@ -642,7 +698,7 @@ class GupkaCommanderApp(QObject):
             return
         self.execute_command(text)
 
-    def execute_command_async(self, text: str) -> bool:
+    def execute_command_async(self, text: str, trace: TaskTrace | None = None) -> bool:
         """Запускает выполнение команды в фоновом QThread без блокировки GUI.
 
         Returns:
@@ -661,7 +717,16 @@ class GupkaCommanderApp(QObject):
             self._emit_chat_message("assistant", msg, status="error")
             return False
 
-        worker = CommandWorker(self.execute_command, clean_text, parent=self)
+        trace = trace or TaskTrace()
+        self.failsafe_monitor.reset_abort()
+        self._abort_audio_handled = False
+        if type(self.spotlight_bar) is SpotlightBar:
+            self.spotlight_bar.show_quick_result("Команда принята")
+            self.spotlight_bar.restore_target_focus()
+        trace.mark("accepted")
+        worker = CommandWorker(
+            lambda command: self.execute_command(command, trace), clean_text, parent=self
+        )
         self._command_worker = worker
         worker.start()
         return True
@@ -677,14 +742,15 @@ class GupkaCommanderApp(QObject):
         if not clean_text:
             return
 
-        logger.info("Получена голосовая транскрипция: %s", clean_text)
+        trace = TaskTrace()
+        trace.mark("transcribed")
         self.spotlight_bar.set_input_text(clean_text)
         if self._async_execution:
-            self.execute_command_async(clean_text)
+            self.execute_command_async(clean_text, trace)
             return
         self.execute_command(clean_text)
 
-    def execute_command(self, text: str) -> str:
+    def execute_command(self, text: str, trace: TaskTrace | None = None) -> str:
         """
         Основной цикл исполнения команды пользователя.
 
@@ -707,11 +773,13 @@ class GupkaCommanderApp(QObject):
         # Защита от одновременного выполнения команд и реентрантности
         with self._execution_lock:
             if self._is_executing_command:
-                logger.warning("Команда уже выполняется, повторный запрос отклонен: %s", clean_text)
+                logger.warning("Повторный запрос отклонён: команда выполняется")
                 msg = "Предыдущая операция еще не завершена. Пожалуйста, подождите."
                 self._emit_chat_message("assistant", msg, status="error")
                 return msg
             self._is_executing_command = True
+            self._task_trace = trace or TaskTrace()
+            self._task_goal = clean_text
 
         try:
             # Прерываем активное озвучивание предыдущего ответа при поступлении новой команды
@@ -735,10 +803,13 @@ class GupkaCommanderApp(QObject):
 
             # Сброс флага аварийного прерывания FailSafe перед запуском команды
             try:
-                self.failsafe_monitor.reset_abort()
+                if trace is None:
+                    self.failsafe_monitor.reset_abort()
             except Exception as exc:
                 logger.debug("Ошибка сброса FailSafe: %s", exc)
 
+            route = self.intent_router.route(clean_text)
+            self._compact_task = route.tier == ExecutionTier.FAST_PATH
             # Добавляем сообщение пользователя в историю
             self._emit_chat_message("user", clean_text, status="done")
             self._emit_clear_input()
@@ -747,7 +818,6 @@ class GupkaCommanderApp(QObject):
             self._audio_streamed = False
 
             # Определение намерения для логирования и маршрутизации
-            route = self.intent_router.route(clean_text)
             intent_name = str(
                 route.intent.value if hasattr(route.intent, "value") else route.intent
             )
@@ -760,7 +830,11 @@ class GupkaCommanderApp(QObject):
 
             try:
                 # Выполняем команду через маршрутизатор и исполнители
-                response_text = self._dispatch_command(clean_text, route=route)
+                lease = self.model_lifecycle.reserve() if self.model_lifecycle else nullcontext()
+                with lease:
+                    self.failsafe_monitor.check_abort()
+                    response_text = self._dispatch_command(clean_text, route=route)
+                    self.failsafe_monitor.check_abort()
             except InterruptedError:
                 logger.warning("Исполнение команды прервано пользователем (FailSafe).")
                 response_text = "Операция экстренно прервана пользователем (FailSafe)."
@@ -775,7 +849,7 @@ class GupkaCommanderApp(QObject):
                 response_text = f"Не удалось выполнить визуальное действие: {exc}"
                 self._current_response_streamed = False
             except Exception as exc:
-                logger.error("Ошибка при обработке команды '%s': %s", clean_text, exc)
+                logger.error("Ошибка при обработке команды: %s", type(exc).__name__)
                 response_text = f"Произошла ошибка при выполнении: {exc}"
                 self._current_response_streamed = False
 
@@ -789,12 +863,26 @@ class GupkaCommanderApp(QObject):
 
             # Добавляем ответ ассистента в историю, если он не был добавлен потоком
             if not self._current_response_streamed:
+                if self._pending_apps:
+                    self._compact_task = False
                 self._emit_chat_message("assistant", response_text, status="done")
 
             # Озвучиваем ответ через TTS, если не было потокового воспроизведения
             if not self._audio_streamed and self.enable_voice and not self.tray_manager.is_muted():
                 try:
-                    self.voice_pipeline.speak(response_text, blocking=False)
+                    trace_for_voice = self._task_trace
+                    if (
+                        "on_playback_started"
+                        in inspect.signature(self.voice_pipeline.speak).parameters
+                    ):
+                        trace_for_voice.mark("first_sentence")
+                        self.voice_pipeline.speak(
+                            response_text,
+                            blocking=False,
+                            on_playback_started=lambda: trace_for_voice.mark("first_audio"),
+                        )
+                    else:
+                        self.voice_pipeline.speak(response_text, blocking=False)
                 except Exception as exc:
                     logger.warning("Ошибка при воспроизведении ответа через TTS: %s", exc)
 
@@ -802,10 +890,15 @@ class GupkaCommanderApp(QObject):
             self._audio_streamed = False
             self._refresh_context_chips()
 
+            self._task_trace.mark("completed")
             return response_text
         finally:
+            if self.model_lifecycle and self._async_execution:
+                self._emit_agent_inactive()
             with self._execution_lock:
                 self._is_executing_command = False
+            self._task_trace = None
+            self._compact_task = False
 
     def _dispatch_command(self, text: str, route: RouteResult | None = None) -> str:
         """
@@ -818,6 +911,16 @@ class GupkaCommanderApp(QObject):
         Returns:
             str: Результат выполнения для пользователя.
         """
+        from core.agent.goal_verification import is_driver_check
+
+        if is_driver_check(text):
+            self._pending_apps.clear()
+            return self._handle_autonomous_agent(text, remember_goal=True)
+        pending, self._pending_apps = self._pending_apps, []
+        for index, app in enumerate(pending, 1):
+            if text.casefold().strip() in {str(index), app.name.casefold()}:
+                self.failsafe_monitor.check_abort()
+                return self._open_selected_app(app)
         active_route = route or self.intent_router.route(text)
 
         tier_result = self._dispatch_by_tier(text, active_route)
@@ -940,7 +1043,7 @@ class GupkaCommanderApp(QObject):
 
     def _handle_casual_chat(self, text: str) -> str:
         """Чистый диалог с многоходовой историей без планирования инструментов."""
-        if not self.llm_client.is_healthy():
+        if not self._ensure_model_ready():
             return self._offline_casual_chat_reply(text)
         raw_history = self.memory_manager.build_chat_messages(limit=8)
         history: list[dict[str, str]] | None = None
@@ -953,6 +1056,18 @@ class GupkaCommanderApp(QObject):
                 raw_history = raw_history[:-1]
             history = raw_history or None
         return self._stream_cognitive_response(text, history=history)
+
+    def _ensure_model_ready(self) -> bool:
+        if self.model_lifecycle is None:
+            return self.llm_client.is_healthy()
+        if self.model_lifecycle.status.state != ModelState.READY:
+            self.voice_bridge.agent_progress_changed.emit(
+                True, 0, 0, "Загружаю и прогреваю локальную модель", "LLM"
+            )
+        ready = self.model_lifecycle.wait_ready(cancelled=self.failsafe_monitor.is_interrupted)
+        if ready and self._task_trace:
+            self._task_trace.mark("model_ready")
+        return ready
 
     @staticmethod
     def _accepts_kwarg(fn: Any, kwarg: str) -> bool:
@@ -971,11 +1086,21 @@ class GupkaCommanderApp(QObject):
             self._last_agent_goal = text.strip()
 
         engine = self._ensure_react_engine()
-        if engine is None or not self.llm_client.is_healthy():
+        from core.agent.goal_verification import is_driver_check
+
+        if engine is None or (not is_driver_check(text) and not self._ensure_model_ready()):
             return self._handle_ai_cognitive(text)
 
         self._agent_step_cards.clear()
         try:
+            if type(engine) is ReActEngine and self._task_trace:
+                result = engine.run_task(
+                    text, on_step_event=self._emit_agent_step, on_timing=self._task_trace.mark
+                )
+                self._task_trace.mark(result.status)
+                if result.evidence and result.evidence.detail not in result.summary:
+                    return f"{result.summary}\n\nПроверено: {result.evidence.detail}"
+                return result.summary
             return engine.run(text, on_step_event=self._emit_agent_step)
         finally:
             self._emit_agent_inactive()
@@ -1138,11 +1263,26 @@ class GupkaCommanderApp(QObject):
             found_apps = self.app_finder.find(str(route.params["raw_target"]), threshold=60.0)
 
         if found_apps:
-            best_app = found_apps[0]
-            success = self._launch_app(best_app.path)
-            if success:
-                return f"Запущено приложение: {best_app.name}"
-            return f"Не удалось запустить приложение: {best_app.name}"
+            candidates = list({app.name.casefold(): app for app in found_apps[:5]}.values())
+            exact = next(
+                (app for app in candidates if app.name.casefold() == target.casefold()), None
+            )
+            if exact or len(candidates) == 1:
+                return self._open_selected_app(exact or candidates[0])
+            try:
+                settings = json.loads(get_config_path("settings.json").read_text(encoding="utf-8"))
+                enabled = settings["models"]["llm"].get("jev_routing") is True
+            except (KeyError, OSError, ValueError, TypeError):
+                enabled = False
+            suggested = (
+                suggest_application(target, [app.name for app in candidates]) if enabled else None
+            )
+            self.failsafe_monitor.check_abort()
+            if suggested is not None:
+                candidates.insert(0, candidates.pop(suggested))
+            self._pending_apps = candidates
+            choices = ", ".join(f"{i}. {app.name}" for i, app in enumerate(candidates, 1))
+            return f"Какое приложение открыть? Введите номер или название: {choices}"
 
         if self.llm_client.is_healthy():
             query_for_llm = raw_text.strip() or route.query.strip() or target
@@ -1154,6 +1294,17 @@ class GupkaCommanderApp(QObject):
             return self._handle_ai_cognitive(query_for_llm)
 
         return f"Приложение '{target}' не найдено на устройстве."
+
+    def _open_selected_app(self, app: AppInfo) -> str:
+        self.failsafe_monitor.check_abort()
+        if self._launch_app(app.path):
+            from core.agent.goal_verification import verify_app_window
+
+            evidence = verify_app_window(self.os_controller, app.path, self.failsafe_monitor)
+            if evidence:
+                return f"Запущено приложение: {app.name}. {evidence.detail}"
+            return f"Запрос на запуск отправлен. Окно {app.name} пока не подтверждено."
+        return f"Не удалось запустить приложение: {app.name}"
 
     def _handle_vision_interact(self, route: RouteResult, raw_text: str) -> str:
         """Обработка визуальных действий с интерфейсом (Vision Grounding)."""
@@ -1205,17 +1356,23 @@ class GupkaCommanderApp(QObject):
                 target_str = f"'{elem}'" + (f" в окне '{win}'" if win else "")
                 return f"Нажат элемент {target_str}."
 
+            if win and self.uia_manager.find_window(win, fuzzy=False) is None:
+                return f"Окно «{win}» не найдено. Укажите точный заголовок окна."
             logger.info("Элемент '%s' не найден в UIA. Каскадный переход на VisionAgent.", elem)
             return self._fallback_click_with_vision(elem, raw_text)
 
         if action in ("type", "type_text", "type_into_element"):
+            before = self.uia_manager.read_element_value(elem, window_title=win)
             if self.uia_manager.type_into_element(elem, txt, window_title=win):
+                after = self.uia_manager.read_element_value(elem, window_title=win)
+                if not isinstance(before, str) or after != before + txt:
+                    return (
+                        f"Ввод отправлен в поле «{elem}». Прочитать ожидаемое значение не удалось."
+                    )
                 target_str = f"'{elem}'" + (f" в окне '{win}'" if win else "")
                 return f"Введен текст '{txt}' в поле {target_str}."
 
-            logger.info("Поле '%s' не найдено в UIA. Запасной ввод через VisionAgent.", elem)
-            self.vision_agent.type_text(txt)
-            return f"Введен текст: {txt}"
+            return f"Поле «{elem}» недоступно. Укажите окно или уточните название поля."
 
         if action in ("set_toggle", "toggle", "check", "uncheck"):
             state = route.params.get("state")
@@ -1302,8 +1459,13 @@ class GupkaCommanderApp(QObject):
 
     def _ui_on_stream_chunk(self, chunk: str) -> None:
         """Слот главного потока Qt: дописывает входящий токен в активную карточку чата."""
-        self._stream_ui_tokens.append(chunk)
         card = self._active_stream_card
+        from gui.chat_drawer import MessageCard
+
+        if isinstance(card, MessageCard):
+            card.append_stream_text(chunk)
+            return
+        self._stream_ui_tokens.append(chunk)
         if card is not None and hasattr(card, "set_text"):
             card.set_text("".join(self._stream_ui_tokens))
 
@@ -1338,13 +1500,15 @@ class GupkaCommanderApp(QObject):
         sentence_queue: queue.Queue[str | None] = queue.Queue()
 
         def _queue_iter() -> Iterator[str]:
-            while True:
+            while not self.failsafe_monitor.is_interrupted():
                 item = sentence_queue.get()
-                if item is None:
+                if item is None or self.failsafe_monitor.is_interrupted():
                     break
                 yield item
 
-        synthesizer = getattr(self.voice_pipeline, "synthesizer", None)
+        synthesizer = (
+            getattr(self.voice_pipeline, "synthesizer", None) if self.enable_voice else None
+        )
         can_speak = (
             self.enable_voice
             and not self.tray_manager.is_muted()
@@ -1352,9 +1516,19 @@ class GupkaCommanderApp(QObject):
             and hasattr(synthesizer, "speak_stream")
         )
         if can_speak and synthesizer is not None:
-            synthesizer.speak_stream(_queue_iter())
+            trace = self._task_trace
+            if (
+                trace
+                and "on_playback_started" in inspect.signature(synthesizer.speak_stream).parameters
+            ):
+                synthesizer.speak_stream(
+                    _queue_iter(), on_playback_started=lambda: trace.mark("first_audio")
+                )
+            else:
+                synthesizer.speak_stream(_queue_iter())
             self._audio_streamed = True
 
+        audio_queued = False
         tokens: list[str] = []
         try:
             raw_ctx = self.memory_manager.format_system_prompt_context()
@@ -1366,6 +1540,11 @@ class GupkaCommanderApp(QObject):
                 sys_prompt = f"{DEFAULT_CHAT_SYSTEM_PROMPT}\n\n{memory_ctx}"
                 if self._accepts_kwarg(self.llm_client.generate_response_stream, "system_prompt"):
                     stream_kwargs["system_prompt"] = sys_prompt
+            if (
+                "cancelled"
+                in inspect.signature(self.llm_client.generate_response_stream).parameters
+            ):
+                stream_kwargs["cancelled"] = self.failsafe_monitor.is_interrupted
             stream_gen = self.llm_client.generate_response_stream(text, **stream_kwargs)
 
             for chunk in stream_gen:
@@ -1377,6 +1556,8 @@ class GupkaCommanderApp(QObject):
                         card_finished = True
                     raise InterruptedError("Операция экстренно прервана пользователем (FailSafe).")
 
+                if not tokens and self._task_trace:
+                    self._task_trace.mark("first_text")
                 tokens.append(chunk)
                 try:
                     self.voice_bridge.stream_chunk_received.emit(chunk)
@@ -1385,10 +1566,15 @@ class GupkaCommanderApp(QObject):
 
                 for sentence in accumulator.feed(chunk):
                     if can_speak:
+                        if not audio_queued and self._task_trace:
+                            self._task_trace.mark("first_sentence")
+                        audio_queued = True
                         sentence_queue.put(sentence)
 
             tail = accumulator.flush()
             if tail and can_speak:
+                if not audio_queued and self._task_trace:
+                    self._task_trace.mark("first_sentence")
                 sentence_queue.put(tail)
 
             full_text = "".join(tokens).strip()
@@ -1749,11 +1935,20 @@ class GupkaCommanderApp(QObject):
                     name="LlamaTTSAutostart",
                     daemon=True,
                 ).start()
+        if new_tts == "piper" and new_tts != prev_tts:
+            self._prepare_voice()
 
         self._refresh_context_chips()
 
+    def _prepare_voice(self) -> None:
+        if type(self.voice_pipeline) is VoicePipeline:
+            threading.Thread(target=self.voice_pipeline.prepare_tts, daemon=True).start()
+
     def _start_llama_servers(self) -> None:
         """Запускает VLM (:8080) и Qwen3-TTS (:8081) под контролем VRAMBudgetGuard."""
+        if self.model_lifecycle:
+            self.model_lifecycle.preload()
+            return
         starter = getattr(self.llama_manager, "start_all", None) or self.llama_manager.start
         threading.Thread(target=starter, name="LlamaServerAutostart", daemon=True).start()
 
@@ -1789,6 +1984,8 @@ class GupkaCommanderApp(QObject):
         if self.enable_voice:
             try:
                 self.voice_pipeline.start()
+                self._prepare_voice()
+                self._abort_timer.start()
             except Exception as exc:
                 logger.warning("Не удалось запустить голосовой конвейер: %s", exc)
 
@@ -1803,6 +2000,7 @@ class GupkaCommanderApp(QObject):
         if self._is_shutting_down:
             return
         self._is_shutting_down = True
+        self._abort_timer.stop()
         logger.info("Остановка GupkaCommander...")
 
         # 0. Остановка активного фонового воркера команд
@@ -1815,6 +2013,8 @@ class GupkaCommanderApp(QObject):
             worker.wait(1500)
         self._command_worker = None
 
+        if self.model_lifecycle:
+            self.model_lifecycle.close()
         # 0.5. Остановка монитора безопасности FailSafe
         try:
             self.failsafe_monitor.stop()
@@ -1903,6 +2103,15 @@ def parse_arguments() -> argparse.Namespace:
         action="store_true",
         help="Подтвердить CLI-операцию удаления зависимостей без запроса ввода",
     )
+    parser.add_argument(
+        "--benchmark-ui", type=Path, metavar="JSON", help="Замер Alt+Space на рабочем столе"
+    )
+    parser.add_argument(
+        "--benchmark-windows", type=Path, metavar="JSON", help="Приёмочные сценарии UI Automation"
+    )
+    parser.add_argument(
+        "--diagnostics", type=Path, metavar="JSON", help="Записать диагностику сборки и профиля"
+    )
     return parser.parse_args()
 
 
@@ -1960,6 +2169,22 @@ def main() -> int:
     if not isinstance(app, QApplication):
         app = QApplication(sys.argv)
 
+    if args.benchmark_ui:
+        from scripts.benchmark_ui import run_ui_benchmark
+
+        return run_ui_benchmark(app, args.benchmark_ui)
+    if args.benchmark_windows:
+        from scripts.benchmark_windows import run_windows_benchmark
+
+        return run_windows_benchmark(app, args.benchmark_windows, GupkaCommanderApp)
+    if args.diagnostics:
+        from core.diagnostics import capture_diagnostics
+
+        args.diagnostics.write_text(
+            json.dumps(capture_diagnostics(), ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        return 0
+
     icon_path = get_icon_path()
     if icon_path.exists():
         app.setWindowIcon(QIcon(str(icon_path)))
@@ -1974,6 +2199,11 @@ def main() -> int:
         quiet=bool(args.quiet),
         enable_voice=not args.no_voice,
     )
+
+    if not (args.headless or args.quiet or args.no_voice):
+        from gui.settings_dialog import offer_piper_voice_upgrade
+
+        offer_piper_voice_upgrade()
 
     commander = GupkaCommanderApp(
         app=app,

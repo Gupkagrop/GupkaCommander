@@ -65,6 +65,12 @@ class TestIntentRouterSpecifications:
         assert res.target == "telegram"
         assert res.params.get("app") == "telegram"
 
+    def test_transcribed_app_request_with_punctuation(self, router: IntentRouter) -> None:
+        """Распознанная фраза со знаком препинания попадает в быстрый путь."""
+        route = router.route("Пожалуйста, открой приложение Блокнот.")
+        assert route.intent is Intent.OPEN_APP
+        assert route.params["raw_target"] == "Блокнот"
+
     def test_match_search_web_youtube_rock(self, router: IntentRouter) -> None:
         """Спецификация: 'найди в youtube rock' -> SEARCH_WEB."""
         res = router.route("найди в youtube rock")
@@ -101,6 +107,7 @@ class TestIntentRouterComprehensive:
         [
             ("погромче", "up"),
             ("сделай погромче", "up"),
+            ("Сделай громче.", "up"),
             ("прибавь громкость", "up"),
             ("увеличь громкость", "up"),
             ("тише", "down"),

@@ -310,6 +310,7 @@ class TestFailSafeAndSynthesizerHardening:
         monitor.reset_abort()
         monitor._on_mouse_move(0, 0)
         monitor._on_mouse_move(500, 0)
+        monitor._on_mouse_move(0, 0)
         assert monitor.is_aborted() is True
         assert monitor.abort_reason == "Mouse shake detected"
 

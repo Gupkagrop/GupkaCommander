@@ -32,15 +32,16 @@
       "compute_type": "int8"
     },
     "tts": {
-      "engine": "qwen3-tts",
+      "engine": "piper",
       "fallback_engine": "piper",
       "model_name": "Qwen3-TTS-12Hz-1.7B-Base-Q4_K_M.gguf",
       "lang": "ru",
       "port": 8081,
-      "device": "cuda"
+      "device": "cpu"
     },
     "llm": {
       "engine": "llama-cpp",
+      "jev_routing": false,
       "model_name": "Qwen3.5-4B-Q4_K_M.gguf",
       "autostart": true,
       "n_gpu_layers": 99,

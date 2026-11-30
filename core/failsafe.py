@@ -110,16 +110,16 @@ class FailSafeMonitor:
         except Exception:
             pass
 
-    def _calculate_total_distance(self) -> float:
-        """Вычисляет суммарную евклидову дистанцию между соседними точками траектории."""
-        if len(self._mouse_history) < 2:
-            return 0.0
-        return sum(
-            math.hypot(
-                self._mouse_history[i][1] - self._mouse_history[i - 1][1],
-                self._mouse_history[i][2] - self._mouse_history[i - 1][2],
-            )
-            for i in range(1, len(self._mouse_history))
+    def _is_shake(self) -> bool:
+        """Распознаёт резкую смену направления, отличая её от обычного движения."""
+        points = list(self._mouse_history)
+        vectors = [(x2 - x1, y2 - y1) for (_, x1, y1), (_, x2, y2) in zip(points, points[1:])]
+        substantial = [(dx, dy) for dx, dy in vectors if math.hypot(dx, dy) >= 8.0]
+        if sum(math.hypot(dx, dy) for dx, dy in vectors) <= self._shake_threshold_px:
+            return False
+        return any(
+            dx1 * dx2 + dy1 * dy2 < 0.0
+            for (dx1, dy1), (dx2, dy2) in zip(substantial, substantial[1:])
         )
 
     def _on_mouse_move(self, x: int | float, y: int | float) -> None:
@@ -133,8 +133,7 @@ class FailSafeMonitor:
             while self._mouse_history and self._mouse_history[0][0] < cutoff:
                 self._mouse_history.popleft()
 
-            total_distance = self._calculate_total_distance()
-            if total_distance > self._shake_threshold_px:
+            if self._is_shake():
                 self.trigger_abort("Mouse shake detected")
 
     def start(self) -> None:

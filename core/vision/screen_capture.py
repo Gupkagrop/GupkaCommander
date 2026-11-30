@@ -203,6 +203,29 @@ class ScreenFrame:
         """Глобальная геометрия кадра в формате (left, top, width, height)."""
         return (self.left, self.top, self.width, self.height)
 
+    def crop(self, region: MonitorInfo) -> ScreenFrame:
+        """Извлекает часть кадра, сохраняя её глобальные координаты."""
+        x, y = region.left - self.left, region.top - self.top
+        if (
+            x < 0
+            or y < 0
+            or x + region.width > self.width
+            or y + region.height > self.height
+            or len(self.rgb) != self.width * self.height * 3
+        ):
+            raise ValueError("Область не помещается в захваченный кадр.")
+        raster = np.frombuffer(self.rgb, dtype=np.uint8).reshape(self.height, self.width, 3)
+        pixels = raster[y : y + region.height, x : x + region.width].tobytes()
+        return ScreenFrame(
+            region.width,
+            region.height,
+            pixels,
+            monitor_index=self.monitor_index,
+            left=region.left,
+            top=region.top,
+            dpi_scale=self.dpi_scale,
+        )
+
     @property
     def png_bytes(self) -> bytes:
         """Сжатые PNG-байты кадра."""

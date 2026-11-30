@@ -161,7 +161,7 @@ class VADDetector:
 
         rms = float(np.sqrt(np.mean(chunk.astype(np.float32) ** 2)))
         prob = min(1.0, rms / (self.energy_threshold * 2.0))
-        is_speech = rms >= self.energy_threshold
+        is_speech = prob >= self.threshold
         return prob, is_speech
 
     def _run_onnx(self, chunk: np.ndarray) -> float:

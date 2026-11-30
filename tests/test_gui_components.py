@@ -426,6 +426,26 @@ class TestHotkeyManagerHeadless:
         assert not manager.is_active
         assert manager.backend_name == "none"
 
+    def test_win32_worker_registers_without_user32_thread_id(self, qapp: QApplication) -> None:
+        """Нативный ID потока доступен независимо от экспорта функций User32."""
+        from types import SimpleNamespace
+
+        manager = HotkeyManager()
+        user32 = SimpleNamespace(
+            RegisterHotKey=MagicMock(return_value=True),
+            PeekMessageW=MagicMock(return_value=False),
+            UnregisterHotKey=MagicMock(),
+            PostThreadMessageW=MagicMock(),
+        )
+        with patch("gui.hotkey_manager.ctypes.windll.user32", user32):
+            try:
+                assert manager.start()
+                assert manager.backend_name == "win32"
+                assert manager._win32_thread_id
+            finally:
+                manager.stop()
+        user32.UnregisterHotKey.assert_called_once()
+
     def test_both_backends_fail(self, qapp: QApplication) -> None:
         """Проверка сценария, когда оба бэкенда недоступны."""
         manager = HotkeyManager()

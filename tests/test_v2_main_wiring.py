@@ -1031,12 +1031,19 @@ def test_e2e_electron_launch_vision_som_filter_and_retry(
                 {"tool": "press_key", "parameters": {"key": "ctrl+shift+p"}},
                 {"tool": "click_screen", "parameters": {"x": 500, "y": 300}},
             ]
-        return [
-            {
-                "tool": "finish_task",
-                "parameters": {"summary": "Проект создан через палитру команд.", "success": True},
-            }
-        ]
+        if step == 5:
+            return [{"tool": "click_screen", "parameters": {"x": 500, "y": 300}}]
+        if step == 6:
+            return [
+                {
+                    "tool": "finish_task",
+                    "parameters": {
+                        "summary": "Проект создан через палитру команд.",
+                        "success": True,
+                    },
+                }
+            ]
+        return []
 
     mock_llm.plan_actions.side_effect = _plan_side_effect
 
@@ -1094,7 +1101,8 @@ def test_e2e_electron_launch_vision_som_filter_and_retry(
             assert som.last_lookup == {}
 
             retry_resp = app.execute_command("Так, давай ещё раз")
-            assert retry_resp == "Проект создан через палитру команд."
+            assert "Не удалось подтвердить" in retry_resp
+            assert react_engine.last_result.status == "blocked"
             assert (
                 "Повторная попытка цели: открой антигравити и создай новый проект"
                 in seen_calls[3]["prompt"]

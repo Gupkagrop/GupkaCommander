@@ -28,8 +28,8 @@ except ImportError:  # pragma: no cover
 logger = logging.getLogger(__name__)
 
 GIGAAM_SAMPLE_RATE = 16000
-GIGAAM_N_FFT = 400
-GIGAAM_WIN_LENGTH = 400
+GIGAAM_N_FFT = 320
+GIGAAM_WIN_LENGTH = 320
 GIGAAM_HOP_LENGTH = 160
 GIGAAM_N_MELS = 64
 GIGAAM_FMIN = 0.0
@@ -57,45 +57,6 @@ def normalize_brand_terms(text: str) -> str:
     return result
 
 
-def _hz_to_mel_slaney(freq_hz: np.ndarray | float) -> np.ndarray:
-    """Переводит частоту (Гц) в шкалу мел (формула Slaney/librosa)."""
-    f_min = 0.0
-    f_sp = 200.0 / 3.0
-    min_log_hz = 1000.0
-    min_log_mel = (min_log_hz - f_min) / f_sp
-    logstep = np.log(6.4) / 27.0
-
-    freqs = np.asarray(freq_hz, dtype=np.float64)
-    mels = (freqs - f_min) / f_sp
-    high_mask = freqs >= min_log_hz
-    if np.any(high_mask):
-        mels = np.where(
-            high_mask,
-            min_log_mel + np.log(np.maximum(freqs, min_log_hz) / min_log_hz) / logstep,
-            mels,
-        )
-    return mels
-
-
-def _mel_to_hz_slaney(mels: np.ndarray) -> np.ndarray:
-    """Переводит мел-шкалу обратно в герцы (формула Slaney/librosa)."""
-    f_min = 0.0
-    f_sp = 200.0 / 3.0
-    min_log_hz = 1000.0
-    min_log_mel = (min_log_hz - f_min) / f_sp
-    logstep = np.log(6.4) / 27.0
-
-    freqs = f_min + f_sp * mels
-    high_mask = mels >= min_log_mel
-    if np.any(high_mask):
-        freqs = np.where(
-            high_mask,
-            min_log_hz * np.exp(logstep * (mels - min_log_mel)),
-            freqs,
-        )
-    return freqs
-
-
 def build_mel_filterbank(
     sample_rate: int = GIGAAM_SAMPLE_RATE,
     n_fft: int = GIGAAM_N_FFT,
@@ -107,10 +68,10 @@ def build_mel_filterbank(
     n_freqs = n_fft // 2 + 1
     fft_freqs = np.linspace(0.0, float(sample_rate) / 2.0, n_freqs, dtype=np.float64)
 
-    mel_min = float(_hz_to_mel_slaney(fmin))
-    mel_max = float(_hz_to_mel_slaney(fmax))
-    mel_points = np.linspace(mel_min, mel_max, n_mels + 2, dtype=np.float64)
-    hz_points = _mel_to_hz_slaney(mel_points)
+    # GigaAM v3 E2E CTC экспортируется с HTK без нормализации площади фильтров.
+    mel_min, mel_max = 2595.0 * np.log10(1.0 + np.asarray([fmin, fmax]) / 700.0)
+    mel_points = np.linspace(mel_min, mel_max, n_mels + 2)
+    hz_points = 700.0 * (10 ** (mel_points / 2595.0) - 1.0)
 
     f_diff = np.diff(hz_points)
     ramps = hz_points[:, None] - fft_freqs[None, :]
@@ -121,9 +82,6 @@ def build_mel_filterbank(
         upper = ramps[idx + 2] / max(f_diff[idx + 1], 1e-12)
         weights[idx] = np.maximum(0.0, np.minimum(lower, upper))
 
-    # Slaney-нормализация площади каждого треугольного фильтра
-    enorm = 2.0 / np.maximum(hz_points[2 : n_mels + 2] - hz_points[:n_mels], 1e-12)
-    weights *= enorm[:, None]
     return weights.astype(np.float32)
 
 
@@ -140,20 +98,11 @@ def compute_log_mel_spectrogram(
     if audio.size == 0:
         return np.zeros((n_mels, 0), dtype=np.float32)
 
-    pad = n_fft // 2
-    padded = np.pad(
-        audio.astype(np.float32), (pad, pad), mode="reflect" if audio.size > pad else "constant"
-    )
-    if padded.size < win_length:
-        padded = np.pad(padded, (0, win_length - padded.size), mode="constant")
+    samples = audio.astype(np.float32)
+    if samples.size < win_length:
+        samples = np.pad(samples, (0, win_length - samples.size))
 
-    num_frames = 1 + (padded.size - win_length) // hop_length
-    strides = (padded.strides[0] * hop_length, padded.strides[0])
-    frames = np.lib.stride_tricks.as_strided(
-        padded,
-        shape=(num_frames, win_length),
-        strides=strides,
-    )
+    frames = np.lib.stride_tricks.sliding_window_view(samples, win_length)[::hop_length]
 
     window = np.hanning(win_length + 1)[:-1].astype(np.float32)
     windowed = frames * window[None, :]
@@ -166,7 +115,7 @@ def compute_log_mel_spectrogram(
         else build_mel_filterbank(n_fft=n_fft, n_mels=n_mels)
     )
     mel_energy = np.matmul(fb, power_spec.T)
-    log_mel: np.ndarray = np.log(np.maximum(mel_energy, 1e-6)).astype(np.float32)
+    log_mel: np.ndarray = np.log(np.clip(mel_energy, 1e-9, 1e9)).astype(np.float32)
     return log_mel
 
 

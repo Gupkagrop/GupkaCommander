@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QPushButton,
     QSpinBox,
     QVBoxLayout,
@@ -73,8 +75,8 @@ _STT_ENGINE_ITEMS: tuple[tuple[str, str], ...] = (
 )
 
 _TTS_ENGINE_ITEMS: tuple[tuple[str, str], ...] = (
-    ("Qwen3-TTS (GPU)", "qwen3-tts"),
     ("Piper TTS (CPU)", "piper"),
+    ("Qwen3-TTS (GPU)", "qwen3-tts"),
 )
 
 
@@ -189,10 +191,11 @@ def _default_settings() -> dict[str, Any]:
                 "fallback_engine": "faster-whisper",
             },
             "tts": {
-                "engine": "qwen3-tts",
+                "engine": "piper",
                 "fallback_engine": "piper",
             },
             "llm": {
+                "jev_routing": False,
                 "autostart": True,
                 "n_gpu_layers": 99,
                 "context_window": 8192,
@@ -232,6 +235,58 @@ def _combo_value(combo: QComboBox, default: str) -> str:
     """Возвращает data-значение выбранного пункта QComboBox."""
     data = combo.currentData()
     return str(data) if data is not None else default
+
+
+def _write_settings(path: Path, data: dict[str, Any]) -> None:
+    """Записывает настройки в соседний временный файл и атомарно заменяет оригинал."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, prefix=".settings-", delete=False
+    ) as stream:
+        temp_path = Path(stream.name)
+        try:
+            json.dump(data, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+            stream.close()
+            os.replace(temp_path, path)
+        finally:
+            temp_path.unlink(missing_ok=True)
+
+
+def offer_piper_voice_upgrade(
+    parent: QWidget | None = None, *, settings_path: Path | None = None
+) -> None:
+    """Один раз предлагает владельцу существующего профиля поменять движок речи."""
+    path = settings_path or get_config_path("settings.json")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        voice = data["models"]["tts"]
+        if voice.get("engine") not in {"qwen3-tts", "qwen-tts", "qwen_tts"} or voice.get(
+            "piper_upgrade_offered"
+        ):
+            return
+    except (OSError, ValueError, TypeError, AttributeError, KeyError):
+        return
+
+    dialog = QMessageBox(parent)
+    dialog.setWindowTitle("Озвучивание GupkaCommander")
+    dialog.setText("Переключить озвучивание на Piper?")
+    dialog.setInformativeText(
+        "Piper работает на процессоре, быстрее начинает говорить и освобождает видеопамять. "
+        "Выбор можно изменить в настройках."
+    )
+    use_piper = dialog.addButton("Переключить на Piper", QMessageBox.ButtonRole.AcceptRole)
+    dialog.addButton("Оставить Qwen3-TTS", QMessageBox.ButtonRole.RejectRole)
+    dialog.setDefaultButton(use_piper)
+    dialog.exec()
+    if dialog.clickedButton() is use_piper:
+        voice["engine"] = "piper"
+        voice["device"] = "cpu"
+    voice["piper_upgrade_offered"] = True
+    try:
+        _write_settings(path, data)
+    except OSError as exc:
+        logger.warning("Не удалось сохранить выбор озвучивания: %s", exc)
 
 
 class SettingsDialog(QDialog):
@@ -385,7 +440,7 @@ class SettingsDialog(QDialog):
         _populate_combo(
             self.tts_engine_combo,
             _TTS_ENGINE_ITEMS,
-            str(tts_cfg.get("engine", "qwen3-tts")),
+            str(tts_cfg.get("engine", "piper")),
         )
         form.addRow("Синтез речи (TTS):", self.tts_engine_combo)
 
@@ -434,6 +489,15 @@ class SettingsDialog(QDialog):
         layout.addLayout(form)
 
         llm_cfg = self._data["models"]["llm"]
+        self.jev_routing_cb = QCheckBox("Уточнять название приложения через JEV", card)
+        self.jev_routing_cb.setToolTip(
+            "При неоднозначном названии команда и названия подходящих приложений "
+            "передаются в OpenCode API (jev-1.13-free). Требуется переменная окружения "
+            "OPENCODE_API_KEY. Настройка применяется после перезапуска."
+        )
+        self.jev_routing_cb.setChecked(llm_cfg.get("jev_routing") is True)
+        layout.addWidget(self.jev_routing_cb)
+
         self.llm_autostart_cb = QCheckBox(
             "Автоматически запускать llama-server.exe при наличии скачанной VLM", card
         )
@@ -507,8 +571,15 @@ class SettingsDialog(QDialog):
         self._data["ui"]["backdrop"] = _combo_value(self.backdrop_combo, "acrylic")
 
         self._data["models"]["stt"]["engine"] = _combo_value(self.stt_engine_combo, "gigaam-v3")
-        self._data["models"]["tts"]["engine"] = _combo_value(self.tts_engine_combo, "qwen3-tts")
-        self._data["models"]["llm"]["autostart"] = bool(self.llm_autostart_cb.isChecked())
+        tts_cfg = self._data["models"]["tts"]
+        tts_engine = _combo_value(self.tts_engine_combo, "piper")
+        if tts_engine != tts_cfg.get("engine"):
+            tts_cfg["device"] = "cpu" if tts_engine == "piper" else "cuda"
+            tts_cfg["piper_upgrade_offered"] = True
+        tts_cfg["engine"] = tts_engine
+        llm_cfg = self._data["models"]["llm"]
+        llm_cfg["jev_routing"] = self.jev_routing_cb.isChecked()
+        llm_cfg["autostart"] = bool(self.llm_autostart_cb.isChecked())
 
         self._data["audio"]["vad_threshold"] = round(float(self.vad_threshold_spin.value()), 2)
         self._data["audio"]["silence_duration_ms"] = int(self.silence_ms_spin.value())
@@ -516,11 +587,7 @@ class SettingsDialog(QDialog):
             self.shake_threshold_spin.value()
         )
 
-        self._settings_path.parent.mkdir(parents=True, exist_ok=True)
-        self._settings_path.write_text(
-            json.dumps(self._data, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        _write_settings(self._settings_path, self._data)
         self._dep_manager.save_skip_prompt(not self.show_bootstrap_cb.isChecked())
         return self._data
 

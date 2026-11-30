@@ -16,6 +16,7 @@ import time
 from collections.abc import Callable
 from typing import Any, Literal
 
+from core.agent.goal_verification import GoalEvidence, verify_app_window
 from core.app_finder import AppFinder
 from core.browser.cdp_bridge import BrowserCDPBridge
 from core.failsafe import FailSafeMonitor, get_failsafe_monitor, safe_execution
@@ -74,6 +75,7 @@ class ToolExecutionResult:
     engine: EngineType
     error: str = ""
     finished: bool = False
+    evidence: GoalEvidence | None = None
 
 
 def _tool_schema(
@@ -281,6 +283,11 @@ AGENT_TOOL_SCHEMAS: list[dict[str, Any]] = [
         {
             "summary": {"type": "string", "description": "Краткий итог выполнения для ответа."},
             "success": {"type": "boolean", "description": "Успешно ли выполнена задача."},
+            "evidence": {
+                "type": "string",
+                "description": "Дословная цитата актуального наблюдения.",
+            },
+            "needs_input": {"type": "boolean", "description": "Требуется ответ пользователя."},
         },
         ["summary"],
     ),
@@ -411,6 +418,7 @@ class ToolRegistry:
                 error="safety_gate_blocked",
             )
 
+        self.failsafe_monitor.check_abort()
         try:
             res = handler(args)
         except InterruptedError:
@@ -471,7 +479,13 @@ class ToolRegistry:
 
         apps = self.app_finder.find(app_name)
         if apps and self._launch_path(apps[0].path):
-            return self._result("open_application", True, f"Запущено приложение: {apps[0].name}.")
+            evidence = verify_app_window(self.os_controller, apps[0].path, self.failsafe_monitor)
+            message = f"Запрошен запуск приложения: {apps[0].name}."
+            if evidence:
+                message = f"Окно приложения подтверждено: {evidence.detail}."
+            return dataclasses.replace(
+                self._result("open_application", True, message), evidence=evidence
+            )
 
         alias_url = self.os_controller.resolve_alias(app_name)
         if alias_url and self.os_controller.open_url(alias_url):
@@ -618,9 +632,19 @@ class ToolRegistry:
         name = str(params.get("element_name", "")).strip()
         text = str(params.get("text", ""))
         win = str(params.get("window_title", "")).strip() or None
+        old_value = self.uia_manager.read_element_value(name, window_title=win)
         ok = self.uia_manager.type_into_element(name, text, window_title=win)
+        if not ok:
+            return self._result(
+                "type_into_ui_element", False, f"Не удалось ввести текст в «{name}»."
+            )
+        value = self.uia_manager.read_element_value(name, window_title=win)
+        if isinstance(old_value, str) and isinstance(value, str) and value == old_value + text:
+            message = f"Новое значение поля «{name}» подтверждено через UIA."
+            result = self._result("type_into_ui_element", True, message)
+            return dataclasses.replace(result, evidence=GoalEvidence("uia", message))
         return self._result(
-            "type_into_ui_element", ok, f"UIA ввод в '{name}': {'успешно' if ok else 'ошибка'}."
+            "type_into_ui_element", True, f"Ввод отправлен в «{name}», значение не подтверждено."
         )
 
     def _tool_inspect_ui_elements(self, params: dict[str, Any]) -> ToolExecutionResult:

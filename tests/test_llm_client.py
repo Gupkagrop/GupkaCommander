@@ -221,7 +221,8 @@ class TestPlanActions:
             called_kwargs = mock_post.call_args[1]
             user_msg = called_kwargs["json"]["messages"][1]["content"]
             assert isinstance(user_msg, list)
-            assert user_msg[1]["type"] == "image_url"
+            assert user_msg[0]["type"] == "image_url"
+            assert user_msg[1] == {"type": "text", "text": "кликни по синей кнопке"}
 
     @pytest.mark.parametrize(
         ("prompt", "expected_tool", "param_key", "param_val"),

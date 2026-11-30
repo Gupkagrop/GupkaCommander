@@ -303,6 +303,7 @@ class IntentRouter:
 
     def _match_volume_control(self, raw_query: str, lower_query: str) -> RouteResult | None:
         """Распознавание команд изменения системной громкости."""
+        lower_query = lower_query.rstrip(".!?… ")
         vol_up_patterns = (
             r"^(?:сделай\s+)?погромче$",
             r"^(?:сделай\s+)?громче$",
@@ -950,14 +951,17 @@ class IntentRouter:
     def _match_open_app(self, raw_query: str, lower_query: str) -> RouteResult | None:
         """Распознавание команд открытия приложений с учетом алиасов."""
         match = re.match(
-            r"^(?:открой|запусти|стартани)(?:\s+(?:приложение|программу))?\s+(.+)$",
+            r"^(?:пожалуйста[,]?\s+)?(?:открой|запусти|стартани)"
+            r"(?:\s+(?:приложение|программу))?\s+(.+)$",
             raw_query,
             re.IGNORECASE,
         )
         if not match:
             return None
 
-        candidate = match.group(1).strip()
+        candidate = match.group(1).strip().rstrip(".!?… ")
+        if not candidate:
+            return None
         cand_lower = candidate.lower()
 
         # Исключаем попадание веб-алиасов в запуск приложений

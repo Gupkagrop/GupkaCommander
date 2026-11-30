@@ -109,6 +109,7 @@ class TestFastPathIntegration:
                     monitor._on_mouse_move(0, 0)
                     monitor._on_mouse_move(200, 0)
                     monitor._on_mouse_move(450, 0)
+                    monitor._on_mouse_move(200, 0)
                     ctx.check()
                     controller.run_command(f'Start-Process "{apps[0].path}"')
 

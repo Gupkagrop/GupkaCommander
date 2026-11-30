@@ -14,6 +14,8 @@ import logging
 import time
 from typing import Any
 
+import win32gui  # type: ignore[import-untyped]
+
 from core.browser.cdp_bridge import BrowserCDPBridge
 from core.failsafe import FailSafeMonitor, get_failsafe_monitor
 from core.uia.uia_controller import UIAutomationManager
@@ -36,6 +38,7 @@ class StateSnapshot:
     active_window: str = ""
     monitor_index: int = 1
     timestamp: float = 0.0
+    foreground_id: int | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -85,6 +88,29 @@ class StepVerifier:
         if self._failsafe_monitor.is_interrupted():
             self._failsafe_monitor.check_abort()
             raise InterruptedError("FailSafe abort: прерывание работы агента")
+
+    @staticmethod
+    def foreground_id() -> int | None:
+        """Возвращает дескриптор активного окна для защиты от смены фокуса."""
+        try:
+            return int(win32gui.GetForegroundWindow()) or None
+        except win32gui.error:
+            return None
+
+    @staticmethod
+    def browser_is_active() -> bool:
+        """Проверяет класс и заголовок активного окна до обращения к CDP."""
+        hwnd = StepVerifier.foreground_id()
+        if hwnd is None:
+            return True
+        try:
+            class_name = win32gui.GetClassName(hwnd)
+            title = win32gui.GetWindowText(hwnd).lower()
+        except win32gui.error:
+            return False
+        return class_name.startswith("Chrome_WidgetWin") and any(
+            label in title for label in ("chrome", "chromium", "edge", "brave", "vivaldi", "opera")
+        )
 
     def _resolve_monitor_index(self, monitor_index: int | None) -> int:
         """Определяет индекс целевого монитора."""
@@ -155,10 +181,11 @@ class StepVerifier:
         monitor_index: int | None = None,
         include_uia: bool = True,
         include_dom: bool = True,
+        include_screen: bool = True,
     ) -> StateSnapshot:
         """Снимает срез состояния экрана, UIA и DOM для сравнения до/после шага."""
         target_mon = self._resolve_monitor_index(monitor_index)
-        dhash = self._capture_dhash(target_mon)
+        dhash = self._capture_dhash(target_mon) if include_screen else ""
         win_sig, uia_sig = self._capture_uia_signature() if include_uia else ("", "")
         dom_sig = self._capture_dom_signature() if include_dom else ""
         return StateSnapshot(
@@ -168,6 +195,7 @@ class StepVerifier:
             active_window=win_sig,
             monitor_index=target_mon,
             timestamp=time.monotonic(),
+            foreground_id=self.foreground_id(),
         )
 
     @staticmethod

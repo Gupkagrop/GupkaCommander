@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import override
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QElapsedTimer, Qt, QTimer, Signal
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import (
     QFrame,
@@ -192,7 +192,10 @@ class ContextChipBar(QWidget):
         if btn is None:
             return False
 
-        btn.setText(label)
+        if btn.text() == label and (active is None or btn.property("active") == active):
+            return True
+
+        self._apply_chip_label(btn, chip_id, label)
         updated_chips: list[ContextChip] = []
         for chip in self._chips:
             if chip.chip_id != chip_id:
@@ -218,10 +221,20 @@ class ContextChipBar(QWidget):
         btn.setFlat(True)
         btn.setFixedHeight(22)
         btn.setToolTip(chip.tooltip)
+        self._apply_chip_label(btn, chip.chip_id, chip.label)
         btn.setProperty("active", chip.active)
         btn.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         btn.clicked.connect(lambda _checked=False, cid=chip.chip_id: self.chip_clicked.emit(cid))
         return btn
+
+    @staticmethod
+    def _apply_chip_label(btn: QPushButton, chip_id: str, label: str) -> None:
+        btn.setAccessibleName(label)
+        if chip_id == "app":
+            btn.setToolTip(label)
+            if len(label) > 30:
+                label = btn.fontMetrics().elidedText(label, Qt.TextElideMode.ElideRight, 210)
+        btn.setText(label)
 
     def _clear_buttons(self) -> None:
         """Безопасно удаляет все текущие кнопки из layout."""
@@ -255,6 +268,9 @@ class ContextChipBar(QWidget):
                 "QPushButton#contextChip:hover {"
                 f"  background-color: {t.surface_chip_hover}; color: {t.text};"
                 f"  border: 1px solid {t.border};"
+                "}"
+                "QPushButton#contextChip:focus {"
+                f"  border-color: {t.accent};"
                 "}"
             )
 
@@ -357,6 +373,7 @@ class StepCard(QFrame):
 
         self._details_label = QLabel(self)
         self._details_label.setObjectName("stepDetailsLabel")
+        self._details_label.setTextFormat(Qt.TextFormat.PlainText)
         self._details_label.setWordWrap(True)
         self._details_label.setVisible(False)
         root.addWidget(self._details_label)
@@ -476,9 +493,39 @@ class AgentMiniBar(QFrame):
         self.setObjectName("agentMiniBar")
         self._tokens: ThemeTokens = tokens
         self._engine: StepEngine = StepEngine.UIA
+        self._task_clock = QElapsedTimer()
+        self._task_timer = QTimer(self)
+        self._task_timer.setInterval(1_000)
+        self._task_timer.timeout.connect(self._update_elapsed)
 
         self._build_ui()
         self._apply_styles()
+
+    def set_task_context(self, active: bool, goal: str = "") -> None:
+        """Показывает цель и пройденное время текущей задачи."""
+        if active and not self._task_clock.isValid():
+            self._task_clock.start()
+            self._task_timer.start()
+        elif not active:
+            self._task_timer.stop()
+            self._task_clock.invalidate()
+        if goal:
+            self._goal = goal
+        elif not active:
+            self._goal = ""
+        self._elapsed_label.setVisible(active)
+        self._pore.setVisible(not active)
+        self._update_elapsed()
+
+    def _update_elapsed(self) -> None:
+        if not self._task_clock.isValid():
+            return
+        seconds = self._task_clock.elapsed() // 1_000
+        minutes, seconds = divmod(seconds, 60)
+        duration = f"{minutes}:{seconds:02d}"
+        self._elapsed_label.setText(duration)
+        self._elapsed_label.setToolTip(self._goal)
+        self._step_label.setAccessibleDescription(self._goal)
 
     @property
     def pore_widget(self) -> SpongePoreWidget:
@@ -523,9 +570,15 @@ class AgentMiniBar(QFrame):
         safe_total = max(0, int(total_steps))
         safe_step = max(0, int(step_index))
 
-        prefix = f"Шаг {safe_step}/{safe_total}" if safe_total > 0 else f"Шаг {safe_step}"
-        self._step_label.setText(f"{prefix} · {title}")
+        if self._task_clock.isValid():
+            self._step_label.setText(title or "Готовлю задачу")
+        else:
+            prefix = f"Шаг {safe_step}/{safe_total}" if safe_total > 0 else f"Шаг {safe_step}"
+            self._step_label.setText(f"{prefix} · {title}")
+        self._step_label.setToolTip(self._step_label.text())
         self._engine_badge.setText(self._engine.value)
+        self._engine_badge.setVisible(not self._task_clock.isValid())
+        self._progress.setVisible(not self._task_clock.isValid())
 
         if safe_total > 0:
             self._progress.setRange(0, safe_total)
@@ -559,6 +612,8 @@ class AgentMiniBar(QFrame):
 
         self._abort_btn = QPushButton("Esc · Стоп", self)
         self._abort_btn.setObjectName("miniAbortBtn")
+        self._abort_btn.setAccessibleName("Остановить задачу")
+        self._abort_btn.setToolTip("Остановить задачу (Esc)")
         self._abort_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._abort_btn.clicked.connect(self.abort_requested.emit)
         root.addWidget(self._abort_btn)
@@ -575,8 +630,9 @@ class AgentMiniBar(QFrame):
 
         self._step_label = QLabel("Готов к выполнению", self)
         self._step_label.setObjectName("miniStepLabel")
+        self._step_label.setTextFormat(Qt.TextFormat.PlainText)
         self._step_label.setSizePolicy(
-            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Ignored,
             QSizePolicy.Policy.Preferred,
         )
         top_row.addWidget(self._step_label, 1)
@@ -584,6 +640,11 @@ class AgentMiniBar(QFrame):
         self._engine_badge = QLabel(self._engine.value, self)
         self._engine_badge.setObjectName("miniEngineBadge")
         top_row.addWidget(self._engine_badge)
+        self._goal = ""
+        self._elapsed_label = QLabel(self)
+        self._elapsed_label.setAccessibleName("Прошло времени")
+        self._elapsed_label.hide()
+        top_row.addWidget(self._elapsed_label)
         center.addLayout(top_row)
 
         self._progress = QProgressBar(self)
@@ -613,6 +674,9 @@ class AgentMiniBar(QFrame):
             f"border: 1px solid {eng_border}; border-radius: 7px; "
             "padding: 1px 6px; font-size: 10px; font-weight: 700;"
         )
+        self._elapsed_label.setStyleSheet(
+            f"color: {t.text_secondary}; background: transparent; border: none;"
+        )
         self._progress.setStyleSheet(
             f"QProgressBar#miniProgressBar {{ background-color: {t.surface_chip}; "
             "border: none; border-radius: 2px; }"
@@ -624,4 +688,5 @@ class AgentMiniBar(QFrame):
             f"color: {t.danger}; border: 1px solid {t.danger_border}; "
             "border-radius: 11px; padding: 4px 11px; font-size: 11px; font-weight: 700; }"
             f"QPushButton#miniAbortBtn:hover {{ background-color: {t.danger}; color: #FFFFFF; }}"
+            f"QPushButton#miniAbortBtn:focus {{ border-color: {t.accent}; }}"
         )

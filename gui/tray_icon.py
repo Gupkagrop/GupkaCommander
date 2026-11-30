@@ -44,6 +44,7 @@ class TrayManager(QObject):
     show_hide_triggered = Signal()
     mute_toggled = Signal(bool)
     models_triggered = Signal()
+    release_vram_triggered = Signal()
     settings_triggered = Signal()
     quit_requested = Signal()
 
@@ -98,6 +99,10 @@ class TrayManager(QObject):
         self._models_action = QAction("Модели и зависимости...", self)
         self._models_action.triggered.connect(self._on_models_triggered)
         self._menu.addAction(self._models_action)
+
+        release_vram = QAction("Освободить видеопамять", self)
+        release_vram.triggered.connect(self.release_vram_triggered.emit)
+        self._menu.addAction(release_vram)
 
         # 4. Настройки
         self._settings_action = QAction("Настройки...", self)
