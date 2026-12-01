@@ -25,6 +25,7 @@ from core.agent.react_loop import AgentStepEvent, ReActEngine
 from core.app_finder import AppFinder
 from core.brain.llama_manager import LlamaServerManager
 from core.brain.llm_client import LocalLLMClient
+from core.consent import ConsentTarget
 from core.failsafe import FailSafeMonitor
 from core.memory import MemoryManager
 from core.os_controller import OSController
@@ -194,6 +195,43 @@ def test_autonomous_agent_restores_deck_on_error_and_fallback_when_unhealthy(
         mock_react.run.assert_not_called()
         mock_os.search.assert_called_once()
         assert "поиск в сети" in fb_resp.lower()
+    finally:
+        app.shutdown()
+
+
+def test_note_deletion_checks_the_confirmed_version(qapp: QApplication, tmp_path: Path) -> None:
+    app, _, _, failsafe, memory = _build_app(qapp, tmp_path)
+    failsafe.is_aborted.return_value = False
+    try:
+        note_id = memory.add_note("Черновик")
+
+        def approve_changed_note(target: ConsentTarget, deadline: float) -> bool:
+            assert "Черновик" in target.target
+            assert memory.complete_note(note_id)
+            return True
+
+        with patch.object(app._consent_dialog, "confirm", side_effect=approve_changed_note):
+            assert "остановлено" in app._delete_note_with_consent(note_id)
+        assert memory.note_for_deletion(note_id) is not None
+        with patch.object(app._consent_dialog, "confirm", return_value=True):
+            assert "удалена" in app._delete_note_with_consent(note_id)
+        assert memory.note_for_deletion(note_id) is None
+    finally:
+        app.shutdown()
+
+
+def test_window_close_only_targets_the_confirmed_window(qapp: QApplication, tmp_path: Path) -> None:
+    app, os_controller, _, failsafe, _ = _build_app(qapp, tmp_path)
+    failsafe.is_aborted.return_value = False
+    before = (41, 52, 63, "Qt", "Документ")
+    after = (42, 52, 63, "Qt", "Документ")
+    try:
+        with patch.object(app._consent_dialog, "confirm", return_value=True):
+            os_controller.window_for_closing.side_effect = [before, after, before, before]
+            assert "остановлено" in app._close_window_with_consent("Документ")
+            os_controller.close_confirmed_window.assert_not_called()
+            assert "Отправлен запрос" in app._close_window_with_consent("Документ")
+            os_controller.close_confirmed_window.assert_called_once_with(before)
     finally:
         app.shutdown()
 

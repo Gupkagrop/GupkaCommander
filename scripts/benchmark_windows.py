@@ -13,7 +13,15 @@ from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QEventLoop, QTimer
-from PySide6.QtWidgets import QApplication, QCheckBox, QLineEdit, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
 
 from core.app_finder import AppInfo
 from core.task_trace import TaskTrace
@@ -71,9 +79,22 @@ def _case_text(window: TestWindow, name: str, text: str, initial: str = "") -> C
     )
 
 
+def _case_button(window: TestWindow, prefix: str, name: str) -> Case:
+    return Case(
+        name,
+        f"{prefix}нажми кнопку {name}",
+        lambda reply: name in reply and window.last_button == name,
+    )
+
+
 def _cases(window: TestWindow, other: TestWindow, controller: GupkaCommanderApp) -> list[Case]:
     prefix = f"в окне {_WINDOW_TITLE}, "
     same_name = _case_text(window, "поля в разных окнах", "Целевое")
+
+    def prepare_other_window() -> None:
+        other.field.setText("Исходное")
+        other.activateWindow()
+
     return [
         _case_text(window, "ввод в пустое поле", "Тест"),
         _case_text(window, "дописать к значению", "конец", "начало "),
@@ -85,14 +106,10 @@ def _cases(window: TestWindow, other: TestWindow, controller: GupkaCommanderApp)
             same_name.name,
             same_name.command,
             lambda reply: same_name.verify(reply) and other.field.text() == "Исходное",
-            lambda: (other.field.setText("Исходное"), other.activateWindow()),
+            prepare_other_window,
         ),
         *[
-            Case(
-                button,
-                f"{prefix}нажми кнопку {button}",
-                lambda reply, name=button: name in reply and window.last_button == name,
-            )
+            _case_button(window, prefix, button)
             for button in ("Записать образец", "Далее", "Очистить журнал", "Показать справку")
         ],
         Case(
@@ -165,9 +182,25 @@ def _run_command(controller: GupkaCommanderApp, case: Case) -> str:
     reply: list[str] = []
     worker.command_completed.connect(reply.append)
     worker.finished.connect(loop.quit)
+    consent_timer = QTimer()
+    if case.name == "Очистить журнал":
+        def consent_for_fixture() -> None:
+            dialog = QApplication.activeModalWidget()
+            if (
+                isinstance(dialog, QMessageBox)
+                and f"Цель: {_WINDOW_TITLE}\n" in dialog.text()
+                and "Нажать «Очистить журнал»" in dialog.text()
+            ):
+                button = dialog.button(QMessageBox.StandardButton.Yes)
+                if button is not None:
+                    button.click()
+
+        consent_timer.timeout.connect(consent_for_fixture)
+        consent_timer.start(25)
     timer.start(25_000)
     loop.exec()
     timer.stop()
+    consent_timer.stop()
     if not reply:
         raise RuntimeError("Не получен результат команды")
     return reply[0]

@@ -19,6 +19,13 @@ from typing import Any, Literal
 from core.agent.goal_verification import GoalEvidence, verify_app_window
 from core.app_finder import AppFinder
 from core.browser.cdp_bridge import BrowserCDPBridge
+from core.consent import (
+    ConsentRequiredError,
+    ConsentTarget,
+    has_bound_shell_effect,
+    request_consent,
+    unbound_effect,
+)
 from core.failsafe import FailSafeMonitor, get_failsafe_monitor, safe_execution
 from core.memory.memory_manager import MemoryManager
 from core.os_controller import OSController
@@ -310,6 +317,7 @@ class ToolRegistry:
         failsafe_monitor: FailSafeMonitor | None = None,
         confirm_callback: Callable[[str, dict[str, Any], str], bool] | None = None,
         max_output_chars: int = MAX_OUTPUT_CHARS,
+        consent_confirm: Callable[[ConsentTarget, float], bool] | None = None,
     ) -> None:
         """Инициализация реестра инструментов с опциональными зависимостями."""
         self.os_controller = os_controller or OSController()
@@ -322,6 +330,7 @@ class ToolRegistry:
         self.monitor_manager = monitor_manager or MonitorManager()
         self.failsafe_monitor = failsafe_monitor or get_failsafe_monitor()
         self.confirm_callback = confirm_callback
+        self.consent_confirm = consent_confirm
         self.max_output_chars = max(100, min(MAX_OUTPUT_CHARS, max_output_chars))
         self._handlers: dict[str, Callable[[dict[str, Any]], ToolExecutionResult]] = {
             "open_application": self._tool_open_application,
@@ -380,15 +389,15 @@ class ToolRegistry:
             for pattern in _EXTRA_DANGEROUS_PATTERNS:
                 if re.search(pattern, normalized):
                     return False, f"Деструктивная системная команда: {pattern}"
+            if params.get("shell", "powershell") != "powershell" or not has_bound_shell_effect(
+                command
+            ):
+                return False, "Цель или эффект команды оболочки не поддаются проверке."
             return True, ""
 
         if tool_name == "window_control" and str(params.get("action", "")) == "close":
             target = str(params.get("target_window", "")).strip().lower()
             if target in ("explorer", "program manager", "task manager", "диспетчер задач"):
-                if self.confirm_callback and self.confirm_callback(
-                    tool_name, params, f"Закрытие системного окна '{target}'"
-                ):
-                    return True, ""
                 return False, f"Закрытие системного окна '{target}' заблокировано Safety Gate"
 
         return True, ""
@@ -423,6 +432,10 @@ class ToolRegistry:
             res = handler(args)
         except InterruptedError:
             raise
+        except ConsentRequiredError as exc:
+            return self._result(
+                tool_name, False, str(exc), engine=engine, error="safety_gate_blocked"
+            )
         except Exception as exc:
             logger.warning("Ошибка инструмента %s: %s", tool_name, exc)
             return self._result(
@@ -551,6 +564,9 @@ class ToolRegistry:
             ok = self.os_controller.minimize_all()
             return self._result("window_control", ok, "Все окна свернуты.")
 
+        if action == "close":
+            return self._close_with_consent(target)
+
         action_map: dict[str, Callable[[str], bool]] = {
             "minimize": self.os_controller.minimize_window,
             "maximize": self.os_controller.maximize_window,
@@ -565,6 +581,37 @@ class ToolRegistry:
         status_txt = "выполнено" if ok else "не найдено"
         msg = f"Действие '{action}' для окна '{target or 'активного'}': {status_txt}."
         return self._result("window_control", ok, msg)
+
+    def _close_with_consent(self, title: str) -> ToolExecutionResult:
+        original = self.os_controller.window_for_closing(title)
+        if original is None:
+            return self._result(
+                "window_control",
+                False,
+                "Окно не определено однозначно.",
+                error="safety_gate_blocked",
+            )
+        target = ConsentTarget(
+            "Закрыть окно", original[4], "Возможна потеря несохранённых изменений.", original
+        )
+        grant = request_consent(target, self.consent_confirm)
+        current = self.os_controller.window_for_closing(title) if grant else None
+        current_target = (
+            ConsentTarget(target.action, current[4], target.effect, current) if current else None
+        )
+        if grant is None or not grant.consume(current_target, self.failsafe_monitor.is_aborted()):
+            return self._result(
+                "window_control",
+                False,
+                "Закрытие отменено или цель изменилась.",
+                error="safety_gate_blocked",
+            )
+        self.failsafe_monitor.check_abort()
+        assert current is not None
+        ok = self.os_controller.close_confirmed_window(current)
+        return self._result(
+            "window_control", ok, "Запрос закрытия отправлен." if ok else "Окно изменилось."
+        )
 
     def _tool_browser_inspect(self, params: dict[str, Any]) -> ToolExecutionResult:
         if self.browser_bridge is None or not self.browser_bridge.is_available():
@@ -619,6 +666,23 @@ class ToolRegistry:
         name = str(params.get("element_name", "")).strip()
         win = str(params.get("window_title", "")).strip() or None
         ctype = str(params.get("control_type", "")).strip() or None
+        if unbound_effect("click_ui_element", params, ""):
+            if self.consent_confirm is None:
+                return self._result(
+                    "click_ui_element",
+                    False,
+                    "Требуется подтверждение действия.",
+                    error="safety_gate_blocked",
+                )
+            ok = self.uia_manager.click_with_consent(name, win, self.consent_confirm)
+            if not ok:
+                return self._result(
+                    "click_ui_element",
+                    False,
+                    "Действие отменено или цель изменилась.",
+                    error="safety_gate_blocked",
+                )
+            return self._result("click_ui_element", True, f"Подтверждённое нажатие «{name}».")
         ok = self.uia_manager.click_element(name, window_title=win, control_type=ctype)
         return self._result(
             "click_ui_element",

@@ -310,7 +310,19 @@ class MemoryManager:
             )
             return cursor.rowcount > 0
 
-    def delete_note(self, note_id: int) -> bool:
+    def note_for_deletion(self, note_id: int) -> tuple[str, str, str] | None:
+        """Читает содержимое и версию заметки для подтверждения удаления."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT content, created_at, updated_at FROM notes WHERE id = ?", (note_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        return str(row["content"]), str(row["created_at"]), str(row["updated_at"])
+
+    def delete_note(
+        self, note_id: int, *, expected: tuple[str, str, str] | None = None
+    ) -> bool:
         """Удаляет заметку по идентификатору.
 
         Args:
@@ -320,10 +332,14 @@ class MemoryManager:
             True, если заметка удалена, иначе False.
         """
         with self._lock, transaction(self._conn):
-            cursor = self._conn.execute(
-                "DELETE FROM notes WHERE id = ?",
-                (note_id,),
-            )
+            if expected is None:
+                cursor = self._conn.execute("DELETE FROM notes WHERE id = ?", (note_id,))
+            else:
+                cursor = self._conn.execute(
+                    "DELETE FROM notes WHERE id = ? AND content = ? "
+                    "AND created_at = ? AND updated_at = ?",
+                    (note_id, *expected),
+                )
             return cursor.rowcount > 0
 
     def log_turn(

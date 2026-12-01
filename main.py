@@ -31,6 +31,7 @@ from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 from uiautomation import UIAutomationInitializerInThread
 
+from core.agent.checkpoint_store import CheckpointStore
 from core.agent.react_loop import AgentStepEvent, ReActEngine
 from core.agent.step_verifier import StepVerifier
 from core.agent.tool_registry import ToolRegistry
@@ -39,9 +40,16 @@ from core.brain.llama_manager import LlamaServerManager
 from core.brain.llm_client import DEFAULT_CHAT_SYSTEM_PROMPT, LocalLLMClient
 from core.brain.model_lifecycle import ModelLifecycle, ModelState
 from core.browser.cdp_bridge import BrowserCDPBridge
+from core.consent import (
+    ConsentRequiredError,
+    ConsentTarget,
+    has_bound_shell_effect,
+    request_consent,
+    unbound_effect,
+)
 from core.failsafe import FailSafeMonitor, get_failsafe_monitor
 from core.memory import MemoryManager
-from core.os_controller import DangerousCommandError, OSController
+from core.os_controller import DangerousCommandError, OSController, ShellExecutor, WindowIdentity
 from core.paths import get_config_path, get_database_path, get_icon_path, get_logs_dir
 from core.routing.intent_router import ExecutionTier, Intent, IntentRouter, RouteResult
 from core.routing.jev import suggest_application
@@ -52,9 +60,11 @@ from core.vision.som_annotator import SoMAnnotator
 from core.vision.vision_agent import ActionFailedError, VisionAgent
 from core.voice.sentence_streamer import SentenceAccumulator
 from core.voice.voice_pipeline import PipelineState, VoicePipeline
+from gui.consent_dialog import ConsentDialogBridge
 from gui.hotkey_manager import HotkeyManager
 from gui.spotlight_bar import SpotlightBar
 from gui.tray_icon import TrayManager
+from gui.visible_latency import FirstVisibleResponse
 
 logger = logging.getLogger("gupka.main")
 
@@ -106,6 +116,8 @@ class VoiceBridge(QObject):
     state_changed = Signal(str)
     audio_level_received = Signal(float)
     chat_message_requested = Signal(str, str, str)
+    traced_response_requested = Signal(str, str, bool, object)
+    traced_stream_started = Signal(object)
     input_clear_requested = Signal()
     stream_card_started = Signal()
     stream_chunk_received = Signal(str)
@@ -172,6 +184,7 @@ class GupkaCommanderApp(QObject):
         tool_registry: ToolRegistry | None = None,
         step_verifier: StepVerifier | None = None,
         react_engine: ReActEngine | None = None,
+        checkpoint_store: CheckpointStore | None = None,
         enable_voice: bool = True,
         enable_hotkey: bool = True,
         enable_tray: bool = True,
@@ -243,6 +256,7 @@ class GupkaCommanderApp(QObject):
         self.tool_registry: ToolRegistry | None = tool_registry
         self.step_verifier: StepVerifier | None = step_verifier
         self.react_engine: ReActEngine | None = react_engine
+        self._checkpoint_store = checkpoint_store
         self.enable_llm_autostart = enable_llm_autostart
         self._async_execution: bool = async_execution
         self._command_worker: CommandWorker | None = None
@@ -274,6 +288,7 @@ class GupkaCommanderApp(QObject):
 
         # 4. Пользовательский интерфейс (GUI)
         self.spotlight_bar = spotlight_bar or SpotlightBar()
+        self._consent_dialog = ConsentDialogBridge(self.failsafe_monitor.is_aborted)
         self.tray_manager = tray_manager or TrayManager()
         self.hotkey_manager = hotkey_manager or HotkeyManager()
 
@@ -308,6 +323,7 @@ class GupkaCommanderApp(QObject):
                     som_annotator=self.som_annotator,
                     memory_manager=self.memory_manager,
                     failsafe_monitor=self.failsafe_monitor,
+                    consent_confirm=self._consent_dialog.confirm,
                 )
             if self.step_verifier is None:
                 self.step_verifier = StepVerifier(
@@ -327,6 +343,7 @@ class GupkaCommanderApp(QObject):
                 screen_capture=screen_capture,
                 som_annotator=self.som_annotator,
                 failsafe_monitor=self.failsafe_monitor,
+                checkpoint_store=self._checkpoint_store,
             )
         except Exception as exc:
             logger.warning("Не удалось инициализировать ReActEngine: %s", exc)
@@ -385,6 +402,8 @@ class GupkaCommanderApp(QObject):
         self.voice_bridge.state_changed.connect(self.tray_manager.set_state)
         self.voice_bridge.audio_level_received.connect(self._on_ui_audio_level)
         self.voice_bridge.chat_message_requested.connect(self._ui_add_chat_message)
+        self.voice_bridge.traced_response_requested.connect(self._ui_traced_response)
+        self.voice_bridge.traced_stream_started.connect(self._ui_begin_traced_stream)
         self.voice_bridge.input_clear_requested.connect(self._ui_clear_input)
         self.voice_bridge.stream_card_started.connect(self._ui_begin_stream_card)
         self.voice_bridge.stream_chunk_received.connect(self._ui_on_stream_chunk)
@@ -670,12 +689,34 @@ class GupkaCommanderApp(QObject):
         if role == "assistant":
             self.spotlight_bar.show_quick_result(text)
 
+    def _ui_traced_response(
+        self, text: str, status: str, compact: bool, trace: TaskTrace
+    ) -> None:
+        if compact:
+            self.spotlight_bar.add_chat_message("assistant", text, status=status, expand=False)
+            self.spotlight_bar.show_quick_result(text)
+            target = self.spotlight_bar._quick_result
+        else:
+            card = self.spotlight_bar.add_chat_message("assistant", text, status=status)
+            target = card._text_label
+        if text.strip():
+            FirstVisibleResponse(target, lambda: trace.mark("first_visible_response")).watch(target)
+
     def _ui_clear_input(self) -> None:
         """Слот главного потока Qt для очистки поля ввода SpotlightBar."""
         self.spotlight_bar.clear_input()
 
     def _emit_chat_message(self, role: str, text: str, status: str = "done") -> None:
         """Потокобезопасное добавление сообщения в ChatDrawer."""
+        if role == "assistant" and self._task_trace and type(self.spotlight_bar) is SpotlightBar:
+            trace = self._task_trace
+            if self._is_gui_thread():
+                self._ui_traced_response(text, status, self._compact_task, trace)
+            else:
+                self.voice_bridge.traced_response_requested.emit(
+                    text, status, self._compact_task, trace
+                )
+            return
         if self._compact_task and type(self.spotlight_bar) is SpotlightBar:
             self.voice_bridge.compact_history.emit(role, text, status)
             return
@@ -844,6 +885,9 @@ class GupkaCommanderApp(QObject):
                 logger.warning("Попытка выполнения небезопасной команды: %s", exc)
                 response_text = f"Команда заблокирована системой безопасности: {exc}"
                 self._current_response_streamed = False
+            except ConsentRequiredError as exc:
+                response_text = str(exc)
+                self._current_response_streamed = False
             except ActionFailedError as exc:
                 logger.warning("Действие интерфейса не удалось: %s", exc)
                 response_text = f"Не удалось выполнить визуальное действие: {exc}"
@@ -913,6 +957,8 @@ class GupkaCommanderApp(QObject):
         """
         from core.agent.goal_verification import is_driver_check
 
+        if text.casefold().strip().rstrip(".!?") in {"продолжи задачу", "продолжить задачу"}:
+            return self._resume_last_task()
         if is_driver_check(text):
             self._pending_apps.clear()
             return self._handle_autonomous_agent(text, remember_goal=True)
@@ -1001,6 +1047,8 @@ class GupkaCommanderApp(QObject):
     def _dispatch_by_tier(self, text: str, route: RouteResult) -> str | None:
         """Обрабатывает уровни CASUAL_CHAT и AUTONOMOUS_AGENT; для FAST_PATH возвращает None."""
         if self._is_retry_command(text, route):
+            if self._checkpoint_store is not None:
+                return self._resume_last_task()
             prev_goal = self._resolve_last_agent_goal()
             if prev_goal:
                 retry_prompt = (
@@ -1080,7 +1128,21 @@ class GupkaCommanderApp(QObject):
             p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
         )
 
-    def _handle_autonomous_agent(self, text: str, *, remember_goal: bool = True) -> str:
+    def _resume_last_task(self) -> str:
+        store = self._checkpoint_store
+        checkpoint = store.latest_unfinished() if store else None
+        if checkpoint is None:
+            return "Нет сохранённой задачи для продолжения."
+        if checkpoint.state != "ready":
+            return (
+                "Результат последнего действия неизвестен. Проверьте его и "
+                "отправьте команду только на оставшиеся действия."
+            )
+        return self._handle_autonomous_agent(checkpoint.goal, resume_id=checkpoint.run_id)
+
+    def _handle_autonomous_agent(
+        self, text: str, *, remember_goal: bool = True, resume_id: str | None = None
+    ) -> str:
         """Запускает ReActEngine с живыми StepCard/AgentMiniBar; при недоступной LLM — fallback."""
         if remember_goal and text.strip():
             self._last_agent_goal = text.strip()
@@ -1089,15 +1151,22 @@ class GupkaCommanderApp(QObject):
         from core.agent.goal_verification import is_driver_check
 
         if engine is None or (not is_driver_check(text) and not self._ensure_model_ready()):
+            if resume_id is not None:
+                return "Продолжение отложено. Локальная модель пока недоступна."
             return self._handle_ai_cognitive(text)
 
         self._agent_step_cards.clear()
         try:
-            if type(engine) is ReActEngine and self._task_trace:
+            if type(engine) is ReActEngine and (self._task_trace or resume_id):
                 result = engine.run_task(
-                    text, on_step_event=self._emit_agent_step, on_timing=self._task_trace.mark
+                    text,
+                    on_step_event=self._emit_agent_step,
+                    on_timing=self._task_trace.mark if self._task_trace else None,
+                    resume_id=resume_id,
+                    resume_confirmed=resume_id is not None,
                 )
-                self._task_trace.mark(result.status)
+                if self._task_trace:
+                    self._task_trace.mark(result.status)
                 if result.evidence and result.evidence.detail not in result.summary:
                     return f"{result.summary}\n\nПроверено: {result.evidence.detail}"
                 return result.summary
@@ -1165,12 +1234,37 @@ class GupkaCommanderApp(QObject):
 
         if action in ("delete_note", "delete_user_note"):
             note_id = int(p.get("note_id", 0))
-            if note_id <= 0:
-                return "Не указан номер заметки."
-            ok = self.memory_manager.delete_note(note_id)
-            return f"Заметка #{note_id} удалена." if ok else f"Заметка #{note_id} не найдена."
+            return self._delete_note_with_consent(note_id)
 
         return "Команда памяти не распознана."
+
+    def _delete_note_with_consent(self, note_id: int) -> str:
+        if note_id <= 0:
+            return "Не указан номер заметки."
+        original = self.memory_manager.note_for_deletion(note_id)
+        if original is None:
+            return f"Заметка #{note_id} не найдена."
+        target = self._note_consent_target(note_id, original)
+        grant = request_consent(target, self._consent_dialog.confirm)
+        current = self.memory_manager.note_for_deletion(note_id) if grant else None
+        if grant is None or current is None or not grant.consume(
+            self._note_consent_target(note_id, current), self.failsafe_monitor.is_aborted()
+        ):
+            return "Удаление заметки остановлено. Требуется подтверждение актуальной заметки."
+        self.failsafe_monitor.check_abort()
+        if not self.memory_manager.delete_note(note_id, expected=current):
+            return "Заметка изменилась. Удаление остановлено."
+        return f"Заметка #{note_id} удалена."
+
+    @staticmethod
+    def _note_consent_target(note_id: int, state: tuple[str, str, str]) -> ConsentTarget:
+        content, _, _ = state
+        return ConsentTarget(
+            "Удалить заметку",
+            f"#{note_id} · {content[:100]}",
+            "Заметка будет удалена из локальной памяти.",
+            (note_id, *state),
+        )
 
     def _handle_volume_control(self, route: RouteResult) -> str:
         """Обработка команд управления системной громкостью."""
@@ -1201,8 +1295,7 @@ class GupkaCommanderApp(QObject):
             self.os_controller.maximize_window(target)
             return "Окно развернуто."
         if action == "close":
-            self.os_controller.close_window(target)
-            return "Окно закрыто."
+            return self._close_window_with_consent(target)
         if action == "restore":
             self.os_controller.focus_window(target)
             return "Окно восстановлено."
@@ -1211,6 +1304,30 @@ class GupkaCommanderApp(QObject):
             self.os_controller.minimize_all()
             return "Все окна свернуты."
         return f"Выполнено действие с окном: {action}."
+
+    def _close_window_with_consent(self, title: str) -> str:
+        original = self.os_controller.window_for_closing(title)
+        if original is None:
+            return "Укажите точный заголовок окна, которое нужно закрыть."
+        grant = request_consent(self._window_consent_target(original), self._consent_dialog.confirm)
+        current = self.os_controller.window_for_closing(title) if grant else None
+        if grant is None or current is None or not grant.consume(
+            self._window_consent_target(current), self.failsafe_monitor.is_aborted()
+        ):
+            return "Закрытие остановлено. Требуется подтверждение актуального окна."
+        self.failsafe_monitor.check_abort()
+        if self.os_controller.close_confirmed_window(current):
+            return f"Отправлен запрос закрыть окно «{current[4]}»."
+        return "Окно изменилось или стало недоступно. Закрытие остановлено."
+
+    @staticmethod
+    def _window_consent_target(state: WindowIdentity) -> ConsentTarget:
+        return ConsentTarget(
+            "Закрыть окно",
+            state[4],
+            "Приложение может запросить сохранение изменений.",
+            state,
+        )
 
     def _handle_open_url(self, route: RouteResult, raw_text: str) -> str:
         """Обработка открытия веб-адресов и алиасов сайтов."""
@@ -1249,11 +1366,20 @@ class GupkaCommanderApp(QObject):
         if lower in terminal_keywords or cmd in ("", "terminal"):
             self.os_controller.open_terminal()
             return "Окно терминала запущено."
+        self._check_shell_command(cmd)
         code, stdout, stderr = self.os_controller.run_command(cmd)
         if code == 0:
             preview = stdout.strip()[:100] if stdout.strip() else "успешно"
             return f"Команда выполнена: {preview}"
         return f"Команда завершилась с ошибкой: {stderr.strip()[:100]}"
+
+    @staticmethod
+    def _check_shell_command(command: str) -> None:
+        safe, _ = ShellExecutor().is_safe_command(command)
+        if not safe:
+            raise DangerousCommandError("Обнаружен деструктивный шаблон.")
+        if not has_bound_shell_effect(command):
+            raise DangerousCommandError("Доступны простые команды чтения без записи.")
 
     def _handle_open_app(self, route: RouteResult, raw_text: str = "") -> str:
         """Обработка запуска установленных приложений через AppFinder с fallback к AI."""
@@ -1321,6 +1447,8 @@ class GupkaCommanderApp(QObject):
             return f"Введен текст: {text_to_type}"
 
         if action == "click_screen":
+            if unbound_effect("run_command", {"command": raw_text}, ""):
+                return "Нажатие остановлено. Укажите точное имя элемента и окно."
             if "x" in route.params and "y" in route.params:
                 x = int(route.params["x"])
                 y = int(route.params["y"])
@@ -1331,7 +1459,7 @@ class GupkaCommanderApp(QObject):
             image_b64 = str(frame_info.get("image_b64") or "")
             planned = self.llm_client.plan_actions(raw_text, image_b64=image_b64)
             if planned:
-                return self._execute_planned_actions(planned)
+                return self._execute_planned_actions(planned, goal=raw_text)
             return f"Цель для клика '{route.target}' не найдена на экране."
 
         return f"Выполнено визуальное действие: {action}."
@@ -1352,6 +1480,8 @@ class GupkaCommanderApp(QObject):
         txt = str(route.params.get("text", ""))
 
         if action in ("click", "click_element"):
+            if unbound_effect("click_ui_element", {"element_name": f"{elem} {raw_text}"}, ""):
+                return self._click_ui_with_consent(elem, win)
             if self.uia_manager.click_element(elem, window_title=win):
                 target_str = f"'{elem}'" + (f" в окне '{win}'" if win else "")
                 return f"Нажат элемент {target_str}."
@@ -1457,6 +1587,24 @@ class GupkaCommanderApp(QObject):
         self._stream_ui_tokens = []
         self._active_stream_card = self._setup_stream_card()
 
+    def _ui_begin_traced_stream(self, trace: TaskTrace) -> None:
+        self._ui_begin_stream_card()
+        from gui.chat_drawer import MessageCard
+
+        card = self._active_stream_card
+        if not isinstance(card, MessageCard):
+            return
+        if isinstance(self.spotlight_bar, SpotlightBar):
+            self.spotlight_bar.chat_drawer.follow_latest_response()
+        monitor = FirstVisibleResponse(card, lambda: trace.mark("first_visible_response"))
+
+        def watch_text() -> None:
+            if card.get_text().strip():
+                target = card._stream_view.viewport() if card._stream_view else card._text_label
+                monitor.watch(target)
+
+        card.content_resized.connect(watch_text)
+
     def _ui_on_stream_chunk(self, chunk: str) -> None:
         """Слот главного потока Qt: дописывает входящий токен в активную карточку чата."""
         card = self._active_stream_card
@@ -1490,7 +1638,11 @@ class GupkaCommanderApp(QObject):
         """Потоковая генерация ответа через LLM с озвучиванием и неблокирующей живой печатью."""
         has_drawer = self._has_stream_drawer()
         if has_drawer:
-            if self._is_gui_thread():
+            if self._task_trace and self._is_gui_thread():
+                self._ui_begin_traced_stream(self._task_trace)
+            elif self._task_trace:
+                self.voice_bridge.traced_stream_started.emit(self._task_trace)
+            elif self._is_gui_thread():
                 self._ui_begin_stream_card()
             else:
                 self.voice_bridge.stream_card_started.emit()
@@ -1616,7 +1768,7 @@ class GupkaCommanderApp(QObject):
             else:
                 actions = self.llm_client.plan_actions(text)
             if actions:
-                return self._execute_planned_actions(actions)
+                return self._execute_planned_actions(actions, goal=text)
             return self._stream_cognitive_response(text)
 
         lower = text.strip().lower()
@@ -1626,16 +1778,35 @@ class GupkaCommanderApp(QObject):
         self.os_controller.search(text)
         return f"Команда не найдена локально. Выполняю поиск в сети: {text}"
 
-    def _execute_planned_actions(self, actions: list[dict[str, Any]]) -> str:
+    def _execute_planned_actions(self, actions: list[dict[str, Any]], *, goal: str = "") -> str:
         """Исполнение последовательности действий, сгенерированных LLM/VLM."""
         results: list[str] = []
         for action in actions:
             tool_name = str(action.get("tool", ""))
             parameters = action.get("parameters", {})
             if isinstance(parameters, dict):
+                self.failsafe_monitor.check_abort()
+                if unbound_effect("run_command", {"command": goal}, ""):
+                    if tool_name in {"click_screen", "click_som", "press_key", "type_text"}:
+                        return "Действие остановлено. Укажите точное имя элемента и окно."
+                    if tool_name == "click_ui_element":
+                        element = str(parameters.get("element_name", ""))
+                        window = str(parameters.get("window_title", "")) or None
+                        return self._click_ui_with_consent(element, window)
                 res = self._execute_planned_tool(tool_name, parameters)
                 results.append(res)
+                if (
+                    tool_name == "delete_user_note"
+                    or (tool_name == "window_control" and parameters.get("action") == "close")
+                    or unbound_effect(tool_name, parameters, "")
+                ):
+                    break
         return " ".join(results) if results else "Действия не запланированы."
+
+    def _click_ui_with_consent(self, element: str, window_title: str | None) -> str:
+        if self.uia_manager.click_with_consent(element, window_title, self._consent_dialog.confirm):
+            return f"Нажат элемент {element}."
+        return "Нажатие остановлено. Требуется подтверждение актуального элемента."
 
     def _execute_single_action(self, tool: str, params: dict[str, Any]) -> str:
         """Алиас для обратной совместимости с существующими тестами."""
@@ -1666,6 +1837,7 @@ class GupkaCommanderApp(QObject):
 
         if tool == "run_command":
             cmd = str(params.get("command", ""))
+            self._check_shell_command(cmd)
             code, stdout, stderr = self.os_controller.run_command(cmd)
             return f"Команда '{cmd}' выполнена." if code == 0 else f"Ошибка команды: {stderr}."
 
@@ -1696,6 +1868,8 @@ class GupkaCommanderApp(QObject):
             elem_name = str(params.get("element_name", ""))
             win_title = str(params.get("window_title", "")) or None
             ctrl_type = str(params.get("control_type", "")) or None
+            if unbound_effect(tool, params, ""):
+                return self._click_ui_with_consent(elem_name, win_title)
             if self.uia_manager.click_element(
                 elem_name, window_title=win_title, control_type=ctrl_type
             ):
@@ -1758,8 +1932,7 @@ class GupkaCommanderApp(QObject):
 
         if tool == "delete_user_note":
             nid = int(params.get("note_id", 0))
-            ok = self.memory_manager.delete_note(nid)
-            return f"Заметка #{nid} удалена." if ok else f"Заметка #{nid} не найдена."
+            return self._delete_note_with_consent(nid)
 
         return f"Инструмент '{tool}' не поддерживается."
 
@@ -1781,8 +1954,7 @@ class GupkaCommanderApp(QObject):
             self.os_controller.maximize_window(target)
             return "Окно развернуто."
         if action == "close":
-            self.os_controller.close_window(target)
-            return "Окно закрыто."
+            return self._close_window_with_consent(target)
         if action == "restore":
             self.os_controller.focus_window(target)
             return "Окно восстановлено."
@@ -2107,7 +2279,13 @@ def parse_arguments() -> argparse.Namespace:
         "--benchmark-ui", type=Path, metavar="JSON", help="Замер Alt+Space на рабочем столе"
     )
     parser.add_argument(
+        "--benchmark-chat", type=Path, metavar="JSON", help="Замер первого текста в интерфейсе"
+    )
+    parser.add_argument(
         "--benchmark-windows", type=Path, metavar="JSON", help="Приёмочные сценарии UI Automation"
+    )
+    parser.add_argument(
+        "--benchmark-voice", type=Path, metavar="JSON", help="Приёмка команд через микрофон"
     )
     parser.add_argument(
         "--diagnostics", type=Path, metavar="JSON", help="Записать диагностику сборки и профиля"
@@ -2173,10 +2351,18 @@ def main() -> int:
         from scripts.benchmark_ui import run_ui_benchmark
 
         return run_ui_benchmark(app, args.benchmark_ui)
+    if args.benchmark_chat:
+        from scripts.benchmark_chat import run_chat_benchmark
+
+        return run_chat_benchmark(app, args.benchmark_chat, GupkaCommanderApp)
     if args.benchmark_windows:
         from scripts.benchmark_windows import run_windows_benchmark
 
         return run_windows_benchmark(app, args.benchmark_windows, GupkaCommanderApp)
+    if args.benchmark_voice:
+        from scripts.benchmark_voice import run_voice_benchmark
+
+        return run_voice_benchmark(app, args.benchmark_voice, GupkaCommanderApp)
     if args.diagnostics:
         from core.diagnostics import capture_diagnostics
 
@@ -2212,6 +2398,7 @@ def main() -> int:
         enable_tray=not args.no_tray,
         enable_llm_autostart=not args.headless,
         async_execution=not args.headless,
+        checkpoint_store=CheckpointStore(get_database_path("task_checkpoints.db")),
     )
 
     commander.start(start_hidden=bool(args.quiet))

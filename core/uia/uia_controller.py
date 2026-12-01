@@ -8,13 +8,15 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import uiautomation as auto
 import win32gui  # type: ignore[import-untyped]
+import win32process  # type: ignore[import-untyped]
 from rapidfuzz import fuzz
 
+from core.consent import ConsentRequiredError, ConsentTarget, request_consent, unbound_effect
 from core.failsafe import FailSafeMonitor, get_failsafe_monitor, safe_execution
 from core.vision.monitor_manager import MonitorInfo
 from core.vision.screen_capture import screen_to_norm
@@ -420,8 +422,70 @@ class UIAutomationManager:
                 logger.warning("Элемент '%s' не найден в окне", element_name)
                 return False
 
+            if unbound_effect("click_ui_element", {"element_name": getattr(ctrl, "Name", "")}, ""):
+                raise ConsentRequiredError("Укажите показанное имя элемента для подтверждения.")
             safe.check()
             return self._execute_click_or_invoke(ctrl)
+
+    def click_with_consent(
+        self,
+        element_name: str,
+        window_title: str | None,
+        confirm: Callable[[ConsentTarget, float], bool],
+    ) -> bool:
+        """Подтверждает необратимое нажатие и повторно ищет тот же элемент."""
+        self.monitor.check_abort()
+        original = self._find_consent_element(element_name, window_title)
+        if original is None:
+            return False
+        grant = request_consent(original[0], confirm)
+        if grant is None:
+            return False
+        self.monitor.check_abort()
+        current = self._find_consent_element(element_name, window_title)
+        if current is None:
+            return False
+        invoke_id = getattr(self._auto.PatternId, "InvokePattern", 10000)
+        pattern = self._get_pattern(current[1], invoke_id)
+        if pattern is None or not grant.consume(current[0], self.monitor.is_aborted()):
+            return False
+        self.monitor.check_abort()
+        try:
+            pattern.Invoke()
+        except Exception as exc:
+            logger.warning("Подтверждённое действие UIA не завершилось: %s", exc)
+            return False
+        return True
+
+    def _find_consent_element(
+        self, element_name: str, window_title: str | None
+    ) -> tuple[ConsentTarget, Any] | None:
+        try:
+            window = (
+                self.find_window(window_title, fuzzy=False)
+                if window_title
+                else self._auto.GetForegroundControl()
+            )
+            if window is None or not (hwnd := int(window.NativeWindowHandle)):
+                return None
+            ctrl = self._find_target_element(window, element_name, exact=True)
+            if ctrl is None or not (runtime_id := tuple(ctrl.GetRuntimeId())):
+                return None
+            thread, process = win32process.GetWindowThreadProcessId(hwnd)
+            title = str(win32gui.GetWindowText(hwnd))
+            label = str(ctrl.Name or ctrl.AutomationId)
+            target = ConsentTarget(
+                f"Нажать «{label}»",
+                title,
+                "Нажатие может необратимо изменить данные или отправить их из приложения.",
+                (hwnd, thread, process, runtime_id, label, title),
+            )
+            return target, ctrl
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            logger.debug("Не удалось однозначно определить цель подтверждения: %s", exc)
+            return None
 
     def click_exact_element(self, hwnd: int, element_name: str) -> bool:
         """Нажимает элемент с точным именем в заданном окне."""

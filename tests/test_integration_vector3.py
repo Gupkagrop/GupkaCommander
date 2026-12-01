@@ -73,6 +73,7 @@ def app_bundle(
     mock_vision = MagicMock(spec=VisionAgent)
     mock_failsafe = MagicMock(spec=FailSafeMonitor)
     mock_failsafe.is_interrupted.return_value = False
+    mock_failsafe.is_aborted.return_value = False
 
     router = IntentRouter()
     llm_client = LocalLLMClient(router=router)
@@ -170,7 +171,9 @@ class TestVector3FastPathAndStorage:
         assert len(app.memory_manager.list_notes(only_active=True)) == 0
 
         # 4. Удаление заметки
-        del_resp = app.execute_command(f"удали заметку {note_id}")
+        with patch.object(app._consent_dialog, "confirm", return_value=True) as confirm:
+            del_resp = app.execute_command(f"удали заметку {note_id}")
+        confirm.assert_called_once()
         assert f"#{note_id}" in del_resp
         assert "удалена" in del_resp
         assert len(app.memory_manager.list_notes(only_active=False)) == 0
@@ -357,5 +360,7 @@ class TestVector3FunctionCallingAndTools:
         notes = app.memory_manager.list_notes()
         assert len(notes) == 1
         nid = notes[0]["id"]
-        res5 = app._execute_planned_tool("delete_user_note", {"note_id": nid})
+        with patch.object(app._consent_dialog, "confirm", return_value=True) as confirm:
+            res5 = app._execute_planned_tool("delete_user_note", {"note_id": nid})
+        confirm.assert_called_once()
         assert f"Заметка #{nid} удалена." == res5

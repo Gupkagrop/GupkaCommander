@@ -23,8 +23,14 @@ from typing import Any
 import win32api  # type: ignore[import-untyped]
 import win32con  # type: ignore[import-untyped]
 import win32gui  # type: ignore[import-untyped]
+import win32process  # type: ignore[import-untyped]
 
 logger = logging.getLogger(__name__)
+
+WindowIdentity = tuple[int, int, int, str, str]
+PROTECTED_WINDOW_TITLES = frozenset(
+    {"explorer", "program manager", "task manager", "диспетчер задач"}
+)
 
 
 class DangerousCommandError(PermissionError, ValueError):
@@ -368,6 +374,41 @@ class WindowManager:
             logger.error("Не удалось закрыть окно %d: %s", hwnd, error)
             return False
 
+    def window_for_closing(self, title_query: str) -> WindowIdentity | None:
+        """Находит однозначное видимое окно и фиксирует идентичность цели."""
+        query = title_query.strip().casefold()
+        if not query:
+            return None
+        windows = self.list_windows()
+        matches = [hwnd for hwnd, title in windows if title.casefold() == query]
+        if not matches:
+            matches = [hwnd for hwnd, title in windows if query in title.casefold()]
+        return self._window_identity(matches[0]) if len(matches) == 1 else None
+
+    @staticmethod
+    def _window_identity(hwnd: int) -> WindowIdentity | None:
+        try:
+            if not win32gui.IsWindowVisible(hwnd):
+                return None
+            thread, process = win32process.GetWindowThreadProcessId(hwnd)
+            return hwnd, thread, process, win32gui.GetClassName(hwnd), win32gui.GetWindowText(hwnd)
+        except Exception:
+            return None
+
+    def close_confirmed_window(self, expected: WindowIdentity) -> bool:
+        """Отправляет WM_CLOSE только проверенному окну."""
+        hwnd = expected[0]
+        if expected[4].strip().casefold() in PROTECTED_WINDOW_TITLES:
+            return False
+        if self._window_identity(hwnd) != expected:
+            return False
+        try:
+            win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+            return True
+        except Exception as error:
+            logger.warning("Не удалось закрыть подтверждённое окно %d: %s", hwnd, error)
+            return False
+
     def minimize_all(self) -> bool:
         """Сворачивание всех окон на рабочем столе комбинацией клавиш Win+M."""
         try:
@@ -454,6 +495,12 @@ class OSController:
     def close_window(self, title_query: str) -> bool:
         """Закрытие окна по заголовку."""
         return self.window.close_window(title_query)
+
+    def window_for_closing(self, title_query: str) -> WindowIdentity | None:
+        return self.window.window_for_closing(title_query)
+
+    def close_confirmed_window(self, expected: WindowIdentity) -> bool:
+        return self.window.close_confirmed_window(expected)
 
     def volume_up(self) -> None:
         """Увеличение громкости."""

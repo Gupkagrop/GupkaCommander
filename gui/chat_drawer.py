@@ -647,6 +647,10 @@ class ChatDrawer(QWidget):
             bar.setValue(bar.maximum())
         self._auto_scroll_pending = False
 
+    def follow_latest_response(self) -> None:
+        """Переводит ленту к новому ответу после отправки команды."""
+        self._schedule_scroll_to_bottom(0, force=True)
+
     def _on_scroll_range_changed(self, _min_val: int, max_val: int) -> None:
         """Удерживает ленту внизу при росте RichText-карточек во время стриминга."""
         if not self._auto_scroll_pending:
@@ -662,9 +666,11 @@ class ChatDrawer(QWidget):
 
     def _insert_row_widget(self, row_widget: QWidget) -> None:
         """Добавляет строку с карточкой в конец ленты и планирует автопрокрутку."""
+        bar = self._scroll_area.verticalScrollBar()
+        was_at_bottom = self._auto_scroll_pending or bar.maximum() - bar.value() <= 24
         self._cards_layout.addWidget(row_widget)
         self._rows.append(row_widget)
-        self._schedule_scroll_to_bottom(25)
+        self._schedule_scroll_to_bottom(25, force=was_at_bottom)
 
     def add_message(self, role: str, text: str, status: str = "done") -> MessageCard:
         """

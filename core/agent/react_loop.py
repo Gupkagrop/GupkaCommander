@@ -13,12 +13,14 @@ import dataclasses
 import inspect
 import logging
 import re
+import sqlite3
 import time
 from collections.abc import Callable
 from typing import Any, Literal
 
 import win32gui  # type: ignore[import-untyped]
 
+from core.agent.checkpoint_store import CheckpointStore
 from core.agent.goal_verification import (
     GoalEvidence,
     driver_status,
@@ -30,6 +32,7 @@ from core.agent.step_verifier import StateSnapshot, StepVerifier
 from core.agent.tool_registry import EngineType, ToolExecutionResult, ToolRegistry
 from core.brain.llm_client import LocalLLMClient, strip_thinking_tags
 from core.browser.cdp_bridge import BrowserCDPBridge
+from core.consent import consent_deadline, unbound_effect
 from core.failsafe import FailSafeMonitor, get_failsafe_monitor
 from core.memory.memory_manager import MemoryManager
 from core.uia.uia_controller import UIAutomationManager
@@ -48,6 +51,16 @@ _DEFAULT_BUDGET_SECONDS = 90.0
 _DEFAULT_MAX_BATCH = 3
 _NVIDIA_APP = "NVIDIA App.exe"
 _DRIVER_TAB_NAMES = {"drivers", "драйверы"}
+_READ_ONLY_TOOLS = frozenset({"browser_inspect", "inspect_ui_elements", "wait_seconds"})
+
+
+class _UnverifiedCheckpointError(Exception):
+    pass
+
+
+class _CheckpointResumeError(Exception):
+    pass
+
 
 _BASE_REACT_SYSTEM_PROMPT = (
     "Ты автономный оператор Windows 11 GupkaCommander (режим ReAct). "
@@ -111,6 +124,7 @@ class ReActRunResult:
     duration_ms: float = 0.0
     status: TaskStatus = "failed"
     evidence: GoalEvidence | None = None
+    checkpoint_id: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -132,6 +146,8 @@ class _RunContext:
     extended: bool = False
     last_failed_target: tuple[str, dict[str, Any]] | None = None
     last_failed_scene: tuple[GoalEvidence, ...] = ()
+    checkpoint_id: str | None = None
+    resumed_steps: int = 0
 
     def record(self, stage: str, started: float) -> None:
         if self.on_timing is not None:
@@ -175,6 +191,7 @@ class ReActEngine:
         always_capture_vision: bool = False,
         on_step_event: Callable[[AgentStepEvent], None] | None = None,
         budget_seconds: float = _DEFAULT_BUDGET_SECONDS,
+        checkpoint_store: CheckpointStore | None = None,
     ) -> None:
         """Инициализация ReAct-движка."""
         self.llm_client = llm_client
@@ -201,6 +218,7 @@ class ReActEngine:
         self.max_speculative_batch = max(1, min(4, max_speculative_batch))
         self.always_capture_vision = always_capture_vision
         self.on_step_event = on_step_event
+        self.checkpoint_store = checkpoint_store
         self.last_result: ReActRunResult | None = None
 
         self._sync_llm_tools()
@@ -534,7 +552,10 @@ class ReActEngine:
                 error="focus_changed",
             ), False
         action_start = time.perf_counter()
-        result = self.tool_registry.execute(tool_name, params)
+        if self.checkpoint_store is not None and context.checkpoint_id is not None:
+            self.checkpoint_store.pending(context.checkpoint_id)
+        with consent_deadline(context.deadline):
+            result = self.tool_registry.execute(tool_name, params)
         context.record("action", action_start)
         self.step_verifier.check_failsafe()
         verification_start = time.perf_counter()
@@ -554,6 +575,7 @@ class ReActEngine:
                 "output": result.output,
                 "duration_ms": elapsed,
                 "state_changed": verification.state_changed,
+                "foreground_after": after.foreground_id,
                 "progress": (
                     result.success
                     and bool(
@@ -565,6 +587,15 @@ class ReActEngine:
                 ),
             }
         )
+        if self.checkpoint_store is not None and context.checkpoint_id is not None:
+            if result.error == "safety_gate_blocked":
+                self.checkpoint_store.discard_pending(context.checkpoint_id)
+            elif not result.success or not (
+                verification.state_changed or result.evidence or tool_name in _READ_ONLY_TOOLS
+            ):
+                raise _UnverifiedCheckpointError
+            else:
+                self.checkpoint_store.verified(context.checkpoint_id, context.steps[-1])
         self.step_verifier.check_failsafe()
         self._emit_event(
             callback,
@@ -654,6 +685,7 @@ class ReActEngine:
         obs: _Observation,
         context: _RunContext,
         callback: Callable[[AgentStepEvent], None] | None,
+        goal: str = "",
     ) -> _Outcome | None:
         for batch_pos, action in enumerate(actions[: self.max_speculative_batch]):
             self._check_budget(context)
@@ -671,6 +703,20 @@ class ReActEngine:
                 params = self._resolve_screen_click(params, obs.image_region)
             if not self._can_act(tool, params, obs, context, batch_pos):
                 break
+            if tool in {
+                "click_screen",
+                "click_som",
+                "press_key",
+                "type_text",
+                "browser_type",
+            } and unbound_effect("run_command", {"command": goal}, ""):
+                return _Outcome("blocked", "Не удалось определить эффект и цель действия.")
+            if tool != "click_ui_element" and unbound_effect(tool, params, obs.summary_text):
+                return _Outcome(
+                    "blocked",
+                    "Действие заблокировано: исполнитель не может надёжно привязать "
+                    "подтверждение к конкретной цели.",
+                )
             if tool == "wait_seconds":
                 remaining = max(0.0, context.deadline - time.monotonic())
                 seconds = params.get("seconds")
@@ -721,6 +767,12 @@ class ReActEngine:
         context: _RunContext,
         position: int,
     ) -> bool:
+        if tool not in _READ_ONLY_TOOLS and any(
+            step.get("tool") == tool and step.get("params") == params
+            for step in context.steps[: context.resumed_steps]
+        ):
+            context.hint = "Этот шаг уже подтверждён. Определи следующее действие по новым данным."
+            return False
         if self._target_bound(tool) and self._focus_changed(obs):
             context.hint = "Активное окно изменилось. Проверь цель на новом наблюдении."
             return False
@@ -772,13 +824,19 @@ class ReActEngine:
             obs = self._observe(context.escalated, goal=goal)
             context.record("observation", started)
             context.app_context = obs.app_context
+            if step_idx == 1 and context.resumed_steps:
+                previous = context.steps[context.resumed_steps - 1].get("foreground_after")
+                if isinstance(previous, int) and obs.foreground_id != previous:
+                    return _Outcome(
+                        "blocked", "Активное окно изменилось. Откройте прежнее окно и продолжите."
+                    )
             try:
                 self._check_budget(context)
                 actions = self._plan_step_actions(
                     goal, step_idx, obs, context, system_prompt, callback
                 )
                 self._check_budget(context)
-                outcome = self._execute_batch(step_idx, actions, obs, context, callback)
+                outcome = self._execute_batch(step_idx, actions, obs, context, callback, goal)
             except TimeoutError:
                 if self._extend_budget(context):
                     continue
@@ -890,6 +948,8 @@ class ReActEngine:
         on_step_event: Callable[[AgentStepEvent], None] | None = None,
         *,
         on_timing: TimingCallback | None = None,
+        resume_id: str | None = None,
+        resume_confirmed: bool = False,
     ) -> ReActRunResult:
         """Запускает цикл действий и формирует проверяемый итог."""
         clean_goal = goal.strip()
@@ -897,6 +957,29 @@ class ReActEngine:
         self.step_verifier.reset()
         context = _RunContext(time.monotonic() + self.budget_seconds, self.max_steps, on_timing)
         try:
+            if resume_id is not None:
+                if (
+                    self.checkpoint_store is None
+                    or not resume_confirmed
+                    or is_driver_check(clean_goal)
+                ):
+                    raise _CheckpointResumeError("Для продолжения требуется новое согласие.")
+                checkpoint = self.checkpoint_store.load(resume_id)
+                if (
+                    checkpoint is None
+                    or checkpoint.state != "ready"
+                    or checkpoint.goal != clean_goal
+                ):
+                    raise _CheckpointResumeError(
+                        "Продолжение невозможно: результат последнего действия не подтверждён."
+                    )
+                context.checkpoint_id = resume_id
+                context.steps = checkpoint.steps
+                context.resumed_steps = len(checkpoint.steps)
+            elif (
+                clean_goal and self.checkpoint_store is not None and not is_driver_check(clean_goal)
+            ):
+                context.checkpoint_id = self.checkpoint_store.start(clean_goal)
             if is_driver_check(clean_goal):
                 outcome = self._check_nvidia_driver(context, on_step_event)
             elif clean_goal:
@@ -907,7 +990,19 @@ class ReActEngine:
             outcome = _Outcome("cancelled", "Выполнение остановлено по сигналу безопасности (Esc).")
         except TimeoutError:
             outcome = self._blocked_outcome(context)
+        except _UnverifiedCheckpointError:
+            outcome = _Outcome("blocked", "Результат действия не подтверждён; повтор заблокирован.")
+        except _CheckpointResumeError as exc:
+            outcome = _Outcome("blocked", str(exc))
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            logger.warning("Ошибка контрольной точки: %s", exc)
+            outcome = _Outcome("blocked", "Не удалось безопасно сохранить контрольную точку.")
         succeeded = outcome.status == "succeeded"
+        if succeeded and self.checkpoint_store is not None and context.checkpoint_id is not None:
+            try:
+                self.checkpoint_store.complete(context.checkpoint_id)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                logger.warning("Не удалось завершить контрольную точку: %s", exc)
         self._save_episode_safe(
             clean_goal, context.steps, outcome.summary, succeeded, context.app_context
         )
@@ -920,6 +1015,7 @@ class ReActEngine:
             duration_ms=round((time.perf_counter() - started) * 1000, 2),
             status=outcome.status,
             evidence=outcome.evidence,
+            checkpoint_id=context.checkpoint_id,
         )
         self.last_result = result
         return result
