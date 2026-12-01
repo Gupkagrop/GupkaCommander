@@ -173,6 +173,11 @@ uv run python scripts/build_installer.py
 
 ### Проверки на Windows
 
+Портативная сборка [v2.0.1-rc.2](https://github.com/Gupkagrop/GupkaCommander/releases/tag/v2.0.1-rc.2)
+прошла 60 сценариев Windows. На RTX 5050 Laptop первый текст в прогретом чате появился
+за 927 мс p95 (30 запросов, CUDA), а Alt+Space открыл панель за 23,5 мс p95.
+Приёмка 20 команд через реальный микрофон остаётся открытой.
+
 В портативной сборке доступны следующие команды PowerShell.
 
 ```powershell
