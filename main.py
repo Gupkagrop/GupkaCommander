@@ -1597,9 +1597,14 @@ class GupkaCommanderApp(QObject):
         if isinstance(self.spotlight_bar, SpotlightBar):
             self.spotlight_bar.chat_drawer.follow_latest_response()
         monitor = FirstVisibleResponse(card, lambda: trace.mark("first_visible_response"))
+        first_content = True
 
         def watch_text() -> None:
+            nonlocal first_content
             if card.get_text().strip():
+                if first_content and isinstance(self.spotlight_bar, SpotlightBar):
+                    self.spotlight_bar.chat_drawer.follow_latest_response()
+                first_content = False
                 target = card._stream_view.viewport() if card._stream_view else card._text_label
                 monitor.watch(target)
 
