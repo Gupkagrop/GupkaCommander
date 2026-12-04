@@ -12,6 +12,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
+import sounddevice as sd  # type: ignore[import-untyped]
 from PySide6.QtCore import QEventLoop, QTimer
 from PySide6.QtWidgets import QApplication, QMessageBox
 
@@ -102,8 +103,8 @@ def _listen(pipeline: VoicePipeline, timeout_ms: int = 20000) -> tuple[str, floa
     deadline.setSingleShot(True)
     poll.timeout.connect(lambda: loop.quit() if not events.empty() else None)
     deadline.timeout.connect(loop.quit)
-    pipeline.start()
     try:
+        pipeline.start()
         if pipeline.push_to_talk and not pipeline.arm_voice_capture():
             return "", None
         poll.start(25)
@@ -196,43 +197,53 @@ def _run_case(
     }
 
 
-def run_voice_benchmark(
-    app: QApplication, output: Path, controller_type: type[GupkaCommanderApp]
-) -> int:
-    """Сохраняет измеренные результаты; отсутствие речи считается ошибкой."""
-    settings = get_config_path("settings.json")
-    pipeline = VoicePipeline.from_settings(settings_path=settings)
-    samples: list[dict[str, object]] = []
-    cases = corpus()
+def _create_fixture_controller(
+    app: QApplication, controller_type: type[GupkaCommanderApp], data: str
+) -> GupkaCommanderApp:
+    """Изолирует данные исполнителя, сохраняя исходный профиль для голосовых моделей."""
     old_data = os.environ.get("GUPKA_DATA_DIR")
     try:
-        with TemporaryDirectory(prefix="gupka-voice-acceptance-") as data:
-            os.environ["GUPKA_DATA_DIR"] = data
-            controller = controller_type(
-                app=app,
-                enable_voice=False,
-                enable_hotkey=False,
-                enable_tray=False,
-                async_execution=True,
-            )
-            window, other = TestWindow(WINDOW_TITLE), TestWindow(OTHER_TITLE)
-            try:
-                window.show()
-                other.show()
-                controller.failsafe_monitor.start()
-                for case in cases:
-                    samples.append(_run_case(app, controller, pipeline, window, other, case))
-            finally:
-                pipeline.stop()
-                controller.shutdown()
-                window.close()
-                other.close()
+        os.environ["GUPKA_DATA_DIR"] = data
+        return controller_type(
+            app=app,
+            enable_voice=False,
+            enable_hotkey=False,
+            enable_tray=False,
+            async_execution=True,
+        )
     finally:
         if old_data is None:
             os.environ.pop("GUPKA_DATA_DIR", None)
         else:
             os.environ["GUPKA_DATA_DIR"] = old_data
-    passed = accepted(samples, len(cases))
+
+
+def run_voice_benchmark(
+    app: QApplication, output: Path, controller_type: type[GupkaCommanderApp]
+) -> int:
+    """Сохраняет измеренные результаты; отсутствие речи считается ошибкой."""
+    pipeline = VoicePipeline.from_settings(settings_path=get_config_path("settings.json"))
+    samples: list[dict[str, object]] = []
+    cases = corpus()
+    error: str | None = None
+    with TemporaryDirectory(prefix="gupka-voice-acceptance-") as data:
+        controller = _create_fixture_controller(app, controller_type, data)
+        window, other = TestWindow(WINDOW_TITLE), TestWindow(OTHER_TITLE)
+        try:
+            window.show()
+            other.show()
+            controller.failsafe_monitor.start()
+            for case in cases:
+                samples.append(_run_case(app, controller, pipeline, window, other, case))
+        except sd.PortAudioError:
+            error = "microphone_unavailable"
+            QMessageBox.warning(None, "Приёмка микрофона", "Не удалось открыть вход микрофона.")
+        finally:
+            pipeline.stop()
+            controller.shutdown()
+            window.close()
+            other.close()
+    passed = error is None and accepted(samples, len(cases))
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(
         json.dumps(
@@ -240,6 +251,7 @@ def run_voice_benchmark(
                 "source": "microphone",
                 "activation": "prompt_confirmation" if pipeline.push_to_talk else "vad",
                 "passed": passed,
+                "error": error,
                 "successful": sum(row["passed"] is True for row in samples),
                 "total": len(cases),
                 "samples": samples,

@@ -1,16 +1,33 @@
 """Проверки правил приёмки голоса и ограничения целей."""
 
+import os
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from core.routing.intent_router import ExecutionTier, Intent, IntentRouter, RouteResult
 from scripts.benchmark_voice import (
     WINDOW_TITLE,
     VoiceCase,
+    _create_fixture_controller,
     _listen,
     accepted,
     allowed_route,
     corpus,
 )
+
+
+def test_voice_fixture_restores_model_profile(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GUPKA_DATA_DIR", "model-profile")
+
+    def create(**_: object) -> object:
+        assert os.environ["GUPKA_DATA_DIR"] == "fixture-profile"
+        return fixture
+
+    fixture = object()
+    controller_type = MagicMock(side_effect=create)
+    assert _create_fixture_controller(MagicMock(), controller_type, "fixture-profile") is fixture
+    assert os.environ["GUPKA_DATA_DIR"] == "model-profile"
 
 
 def test_listen_arms_push_to_talk_after_start() -> None:
