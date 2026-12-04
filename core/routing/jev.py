@@ -32,7 +32,7 @@ def suggest_application(query: str, names: Sequence[str]) -> int | None:
         response.raise_for_status()
         answer = response.json()["answers"]["app"]
         choice = answer["choice"]
-        if choice in choices and float(answer["probabilities"][choice]) >= 0.85:
+        if choice in choices and 0.85 <= float(answer["probabilities"][choice]) <= 1:
             return list(choices).index(choice)
     except (requests.RequestException, KeyError, ValueError, TypeError):
         pass

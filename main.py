@@ -1411,9 +1411,11 @@ class GupkaCommanderApp(QObject):
                 return self._open_selected_app(exact or candidates[0])
             try:
                 settings = json.loads(get_config_path("settings.json").read_text(encoding="utf-8"))
-                enabled = settings["models"]["llm"].get("jev_routing") is True
+                llm_settings = settings["models"]["llm"]
+                enabled = isinstance(llm_settings, dict) and llm_settings.get("jev_routing") is True
             except (KeyError, OSError, ValueError, TypeError):
                 enabled = False
+            self.failsafe_monitor.check_abort()
             suggested = (
                 suggest_application(target, [app.name for app in candidates]) if enabled else None
             )
