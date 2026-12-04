@@ -153,6 +153,34 @@ def test_visual_task_stops_before_observing_a_different_window() -> None:
     observe.assert_not_called()
 
 
+def test_named_task_blocks_before_planning_when_other_window_is_active() -> None:
+    tools = MagicMock()
+    tools.os_controller.list_windows.return_value = [(11, "Калькулятор"), (22, "Блокнот")]
+    verifier = MagicMock()
+    verifier.foreground_id.return_value = 22
+    engine = ReActEngine(MagicMock(), tools, step_verifier=verifier)
+    with patch.object(engine, "_observe") as observe:
+        outcome = engine._run_steps(
+            "В окне «Калькулятор», нажми 7, затем нажми Плюс",
+            _RunContext(time.monotonic() + 5, 2),
+            None,
+        )
+    assert outcome.status == "blocked"
+    assert "Калькулятор" in outcome.summary
+    observe.assert_not_called()
+
+
+def test_named_task_cannot_send_a_click_to_another_named_window() -> None:
+    verifier = MagicMock()
+    verifier.foreground_id.return_value = 11
+    engine = ReActEngine(MagicMock(), MagicMock(), step_verifier=verifier)
+    region = MonitorInfo(1, 0, 0, 100, 100)
+    obs = _Observation(region, "", "", foreground_id=11)
+    context = _RunContext(time.monotonic() + 5, 2, named_window_title="Калькулятор")
+    assert not engine._can_act("click_ui_element", {"window_title": "Блокнот"}, obs, context, 0)
+    assert engine._can_act("click_ui_element", {"window_title": "калькулятор"}, obs, context, 0)
+
+
 def test_visual_click_checks_the_top_window_at_the_target_point() -> None:
     engine = ReActEngine(MagicMock(), MagicMock())
     with (

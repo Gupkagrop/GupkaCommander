@@ -35,6 +35,7 @@ from core.browser.cdp_bridge import BrowserCDPBridge
 from core.consent import consent_deadline, unbound_effect
 from core.failsafe import FailSafeMonitor, get_failsafe_monitor
 from core.memory.memory_manager import MemoryManager
+from core.routing.intent_router import IntentRouter
 from core.uia.uia_controller import UIAutomationManager
 from core.vision.monitor_manager import MonitorInfo, MonitorManager
 from core.vision.screen_capture import ScreenCapture, norm_to_screen
@@ -164,6 +165,7 @@ class _RunContext:
     ocr_frame: tuple[str, str] | None = None
     awaiting_visual_confirmation: bool = False
     visual_focus: int | None = None
+    named_window_title: str = ""
 
     def record(self, stage: str, started: float) -> None:
         if self.on_timing is not None:
@@ -962,6 +964,14 @@ class ReActEngine:
         if self._target_bound(tool) and self._focus_changed(obs):
             context.hint = "Активное окно изменилось. Проверь цель на новом наблюдении."
             return False
+        if (
+            context.named_window_title
+            and tool in {"click_ui_element", "type_into_ui_element", "inspect_ui_elements"}
+            and (title := str(params.get("window_title") or "").strip())
+            and title.casefold() != context.named_window_title.casefold()
+        ):
+            context.hint = "Используй окно, которое пользователь указал в запросе."
+            return False
         if tool in {"click_screen", "click_som"} and obs.image_b64 is None:
             context.hint = "Кадр окна недоступен. Не угадывай координаты."
             return False
@@ -995,6 +1005,12 @@ class ReActEngine:
         context: _RunContext,
         callback: Callable[[AgentStepEvent], None] | None,
     ) -> _Outcome:
+        if goal.casefold().startswith(("в окне", "внутри")):
+            _, context.named_window_title = IntentRouter.extract_window_context(goal)
+        title = context.named_window_title
+        target = self._named_window(title) if title else None
+        if context.named_window_title and target is None:
+            return _Outcome("needs_input", f"Уточните окно «{context.named_window_title}».")
         system_prompt = self._build_system_prompt(goal)
         for step_idx in range(1, 2 * context.max_steps + 1):
             if (
@@ -1003,6 +1019,8 @@ class ReActEngine:
                 if not self._extend_budget(context):
                     break
             self.step_verifier.check_failsafe()
+            if target is not None and target != self.step_verifier.foreground_id():
+                return _Outcome("blocked", f"Активируйте окно «{context.named_window_title}».")
             if (
                 context.visual_focus is not None
                 and context.visual_focus != self.step_verifier.foreground_id()
@@ -1016,6 +1034,8 @@ class ReActEngine:
             )
             started = time.perf_counter()
             obs = self._observe(context.escalated, goal=goal)
+            if target is not None and obs.foreground_id != target:
+                return _Outcome("blocked", "Указанное окно потеряло фокус во время наблюдения.")
             if context.visual_focus is not None and context.visual_focus != obs.foreground_id:
                 return _Outcome("blocked", "Активное окно изменилось. Продолжение остановлено.")
             if obs.image_b64 is not None:
@@ -1045,6 +1065,14 @@ class ReActEngine:
             if not actions:
                 break
         return self._blocked_outcome(context)
+
+    def _named_window(self, title: str) -> int | None:
+        """Принимает только одно окно с точным заголовком из команды."""
+        matches = [
+            hwnd for hwnd, name in self.tool_registry.os_controller.list_windows()
+            if name.casefold() == title.casefold()
+        ]
+        return matches[0] if len(matches) == 1 else None
 
     def _extend_budget(self, context: _RunContext) -> bool:
         if context.extended or not any(step["progress"] for step in context.steps):

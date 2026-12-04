@@ -199,8 +199,10 @@ class IntentRouter:
 
     def _is_compound_autonomous_task(self, lower_query: str) -> bool:
         """Проверяет, является ли запрос составным многошаговым заданием."""
-        if lower_query.startswith(("запомни", "в окне", "внутри")):
+        if lower_query.startswith("запомни"):
             return False
+        if lower_query.startswith(("в окне", "внутри")):
+            return self._is_named_window_sequence(lower_query)
         if self._CASUAL_PREFIX_RE.search(lower_query) and not self._SUBSEQUENT_ACTION_RE.search(
             lower_query
         ):
@@ -214,6 +216,21 @@ class IntentRouter:
         ):
             return True
         return False
+
+    def _is_named_window_sequence(self, query: str) -> bool:
+        """Распознаёт несколько действий в явно названном окне, сохраняя литералы ввода."""
+        body, window_title = self.extract_window_context(query)
+        if not window_title or not self._LEADING_ACTION_RE.match(body):
+            return False
+        if self._parse_uia_type_command(body) is not None:
+            return False
+        actions = re.sub(r'«[^»]*»|"[^"]*"', "", body)
+        if self._SUBSEQUENT_ACTION_RE.search(actions):
+            return True
+        return any(
+            self._LEADING_ACTION_RE.match(part.lstrip(" ,.;:!?"))
+            for part in self._SEQUENTIAL_CONNECTOR_RE.split(actions)[1:]
+        )
 
     def _classify_cognitive_tier(self, lower_query: str) -> ExecutionTier:
         """Разделяет AI_COGNITIVE на разговорный CASUAL_CHAT и AUTONOMOUS_AGENT."""
@@ -614,7 +631,8 @@ class IntentRouter:
             return "google"
         return "google"
 
-    def _extract_window_context(self, text: str) -> tuple[str, str]:
+    @staticmethod
+    def extract_window_context(text: str) -> tuple[str, str]:
         """Извлечение контекста окна ('в окне ...' / 'внутри ...') из запроса.
 
         Args:
@@ -743,7 +761,7 @@ class IntentRouter:
         if re.search(r"(?:координатам\s+)?\d+\s*[, ]\s*\d+", lower_query):
             return None
 
-        body, window_title = self._extract_window_context(raw_query)
+        body, window_title = self.extract_window_context(raw_query)
         has_window = bool(window_title)
 
         # 1. Проверка команд ввода текста

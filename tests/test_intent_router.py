@@ -14,13 +14,34 @@ from pathlib import Path
 
 import pytest
 
-from core.routing.intent_router import Intent, IntentRouter, RouteResult
+from core.routing.intent_router import ExecutionTier, Intent, IntentRouter, RouteResult
 
 
 @pytest.fixture
 def router() -> IntentRouter:
     """Фикстура создания стандартного маршрутизатора."""
     return IntentRouter()
+
+
+@pytest.mark.parametrize("separator", [", затем ", ", ", " и "])
+def test_named_window_routes_multiple_clicks_to_agent(router: IntentRouter, separator: str) -> None:
+    text = f"В окне «Калькулятор», нажми кнопку 7{separator}нажми кнопку Плюс"
+    result = router.route(text)
+    assert result.tier == ExecutionTier.AUTONOMOUS_AGENT
+    assert result.query == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "В окне «Тест», введи в поле Название текст «первый, затем нажми второй»",
+        "В окне «Тест», нажми кнопку «Первый, затем нажми второй»",
+    ],
+)
+def test_named_window_ignores_actions_in_quotes(router: IntentRouter, text: str) -> None:
+    result = router.route(text)
+    assert result.intent == Intent.UI_AUTOMATION
+    assert result.tier == ExecutionTier.FAST_PATH
 
 
 class TestIntentEnumAndRouteResult:
