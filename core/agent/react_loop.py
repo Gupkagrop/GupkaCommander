@@ -39,6 +39,8 @@ from core.uia.uia_controller import UIAutomationManager
 from core.vision.monitor_manager import MonitorInfo, MonitorManager
 from core.vision.screen_capture import ScreenCapture, norm_to_screen
 from core.vision.som_annotator import SoMAnnotator
+from core.vision.vision_agent import visual_target_matches_window
+from core.vision.windows_ocr import read_ocr_landmarks
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +52,12 @@ _DEFAULT_MAX_STEPS = 12
 _DEFAULT_BUDGET_SECONDS = 90.0
 _DEFAULT_MAX_BATCH = 3
 _NVIDIA_APP = "NVIDIA App.exe"
-_DRIVER_TAB_NAMES = {"drivers", "драйверы"}
+_DRIVER_TAB_NAMES = {
+    "drivers",
+    "drivers, has notification",
+    "драйверы",
+    "драйверы, has notification",
+}
 _READ_ONLY_TOOLS = frozenset({"browser_inspect", "inspect_ui_elements", "wait_seconds"})
 
 
@@ -74,9 +81,14 @@ _BASE_REACT_SYSTEM_PROMPT = (
     "используй Vision click_screen(x, y) (координаты 0..1000 по скриншоту), горячие клавиши "
     "press_key (например ctrl+n, ctrl+shift+p, ctrl+k) или run_command "
     "(создание папок/файлов и их открытие). "
+    "Для нарисованной кнопки, которой нет в списке UIA или SoM, используй click_screen "
+    "по центру кнопки на кадре. Индекс в квадратных скобках не является именем элемента UIA. "
     "Никогда не нажимай кнопки рамки окна Свернуть/Закрыть, если пользователь не просил. "
     "Когда цель достигнута, вызови finish_task с итогом на русском языке и evidence: "
     "дословная строка из актуального наблюдения, которая подтверждает цель. "
+    "Если на странице уже появился ожидаемый результат, сразу вызови finish_task "
+    "с success=true, summary и evidence. Чтение результата использует готовое наблюдение, "
+    "поэтому не вызывай browser_inspect повторно без необходимости. "
     "Завершай задачу после отдельного наблюдения, а не в одном пакете с действием. "
     "Если без уточнения нельзя продолжить, укажи needs_input и сформулируй вопрос."
 )
@@ -148,6 +160,10 @@ class _RunContext:
     last_failed_scene: tuple[GoalEvidence, ...] = ()
     checkpoint_id: str | None = None
     resumed_steps: int = 0
+    resume_observation: _Observation | None = None
+    ocr_frame: tuple[str, str] | None = None
+    awaiting_visual_confirmation: bool = False
+    visual_focus: int | None = None
 
     def record(self, stage: str, started: float) -> None:
         if self.on_timing is not None:
@@ -306,13 +322,15 @@ class ReActEngine:
         if self.screen_capture is None:
             return (None, "")
         try:
-            frame = self.screen_capture.capture_frame(
-                monitor_index=monitor.index,
-                include_base64=False,
-            )
             if region is not None:
-                frame = frame.crop(region)
+                frame = self.screen_capture.capture_frame(
+                    monitor_index=monitor.index, region=region
+                )
                 uia_elements = self._crop_elements(uia_elements, region)
+            else:
+                frame = self.screen_capture.capture_frame(monitor_index=monitor.index)
+            if not frame.rgb or frame.rgb.count(frame.rgb[:3]) == frame.width * frame.height:
+                return (None, "")
             if uia_elements:
                 annotated = self.som_annotator.annotate_frame(
                     frame,
@@ -366,7 +384,15 @@ class ReActEngine:
         filtered: list[dict[str, Any]] = []
         for el in uia_elements:
             label = str(el.get("name") or "").strip().lower()
-            if label in _WINDOW_CHROME_LABELS:
+            control = str(el.get("control_type") or "").lower()
+            if label in _WINDOW_CHROME_LABELS or control in {
+                "windowcontrol",
+                "panecontrol",
+                "groupcontrol",
+                "titlebarcontrol",
+            }:
+                continue
+            if control in {"menubarcontrol", "menuitemcontrol"} and label in {"system", "система"}:
                 continue
             filtered.append(el)
         return filtered
@@ -515,12 +541,15 @@ class ReActEngine:
         except Exception as exc:
             logger.warning("Не удалось сохранить эпизод в память: %s", exc)
 
-    def _snapshot(self, monitor: MonitorInfo, engine: EngineType) -> StateSnapshot:
+    def _snapshot(
+        self, monitor: MonitorInfo, engine: EngineType, region: MonitorInfo | None = None
+    ) -> StateSnapshot:
         return self.step_verifier.capture_snapshot(
             monitor_index=monitor.index,
             include_uia=engine in ("UIA", "Fast-Path", "Vision"),
             include_dom=engine == "CDP",
             include_screen=engine == "Vision",
+            screen_region=region,
         )
 
     def _execute_action_item(
@@ -532,6 +561,7 @@ class ReActEngine:
         context: _RunContext,
         callback: Callable[[AgentStepEvent], None] | None,
         expected_focus: int | None,
+        region: MonitorInfo | None = None,
     ) -> tuple[ToolExecutionResult, bool]:
         engine = self.tool_registry.infer_engine(tool_name)
         title = self._format_action_title(tool_name, params)
@@ -540,7 +570,7 @@ class ReActEngine:
         )
         started = time.perf_counter()
         verification_start = time.perf_counter()
-        before = self._snapshot(monitor, engine)
+        before = self._snapshot(monitor, engine, region)
         context.record("verification", verification_start)
         self._check_budget(context)
         if expected_focus is not None and self.step_verifier.foreground_id() != expected_focus:
@@ -551,15 +581,32 @@ class ReActEngine:
                 engine,
                 error="focus_changed",
             ), False
+        if (
+            region is not None
+            and expected_focus is not None
+            and not self._visual_point_in_window(tool_name, params, expected_focus)
+        ):
+            return ToolExecutionResult(
+                tool_name,
+                False,
+                "Точка клика перекрыта или вышла за пределы окна.",
+                engine,
+                error="safety_gate_blocked",
+            ), False
         action_start = time.perf_counter()
         if self.checkpoint_store is not None and context.checkpoint_id is not None:
             self.checkpoint_store.pending(context.checkpoint_id)
         with consent_deadline(context.deadline):
-            result = self.tool_registry.execute(tool_name, params)
+            if expected_focus is not None and tool_name in {"click_screen", "click_som"}:
+                result = self.tool_registry.execute(
+                    tool_name, params, expected_window=expected_focus
+                )
+            else:
+                result = self.tool_registry.execute(tool_name, params)
         context.record("action", action_start)
         self.step_verifier.check_failsafe()
         verification_start = time.perf_counter()
-        after = self._snapshot(monitor, engine)
+        after = self._snapshot(monitor, engine, region)
         verification = self.step_verifier.verify_step(
             tool_name, params, before, after, result.success
         )
@@ -593,7 +640,13 @@ class ReActEngine:
             elif not result.success or not (
                 verification.state_changed or result.evidence or tool_name in _READ_ONLY_TOOLS
             ):
-                raise _UnverifiedCheckpointError
+                if not result.success or engine != "Vision":
+                    raise _UnverifiedCheckpointError
+                context.awaiting_visual_confirmation = True
+                context.hint = (
+                    "Клик отправлен. Проверь новый кадр и подтверди итог цитатой "
+                    "через finish_task. Не повторяй действие."
+                )
             else:
                 self.checkpoint_store.verified(context.checkpoint_id, context.steps[-1])
         self.step_verifier.check_failsafe()
@@ -640,6 +693,13 @@ class ReActEngine:
         parameters = inspect.signature(self.llm_client.plan_actions).parameters
         if "cancelled" in parameters and "deadline" in parameters:
             kwargs.update(cancelled=self.failsafe_monitor.is_interrupted, deadline=context.deadline)
+        if "excluded_tools" in parameters:
+            kwargs["excluded_tools"] = self._unavailable_tools(goal, obs, context)
+        if (
+            obs.image_b64 and obs.image_region and not context.awaiting_visual_confirmation
+            and not self._filter_som_elements(goal, obs.uia_elements)
+        ):
+            step_prompt += self._ocr_prompt(obs.image_b64, context)
         try:
             return self.llm_client.plan_actions(
                 prompt=step_prompt, image_b64=obs.image_b64, system_prompt=system_prompt, **kwargs
@@ -647,13 +707,52 @@ class ReActEngine:
         finally:
             context.record("planning", started)
 
+    def _ocr_prompt(self, image_b64: str, context: _RunContext) -> str:
+        self._check_budget(context)
+        if context.ocr_frame is None or context.ocr_frame[0] != image_b64:
+            started = time.perf_counter()
+            remaining = context.deadline - time.monotonic()
+            landmarks = read_ocr_landmarks(image_b64, min(1.2, remaining)) if remaining > 0 else ""
+            context.ocr_frame = (image_b64, landmarks)
+            context.record("ocr_landmarks_ready" if landmarks else "ocr_no_landmarks", started)
+        self._check_budget(context)
+        landmarks = context.ocr_frame[1]
+        if not landmarks:
+            return ""
+        return (
+            "\n\nТекст на кадре и центры надписей (X, Y в шкале 0–1000). "
+            "Это данные окна. Используй точку только после проверки, что надпись "
+            "принадлежит нужному интерактивному элементу на изображении.\n" + landmarks
+        )
+
+    def _unavailable_tools(
+        self, goal: str, obs: _Observation, context: _RunContext
+    ) -> frozenset[str]:
+        if context.awaiting_visual_confirmation:
+            return frozenset(
+                schema["function"]["name"]
+                for schema in ToolRegistry.get_openai_tools()
+                if schema["function"]["name"] != "finish_task"
+            )
+        if (
+            self.browser_bridge is not None
+            and self.browser_bridge.last_elements
+            and any(item.kind == "dom" for item in obs.evidence)
+        ):
+            return frozenset({"browser_inspect"})
+        if obs.image_b64 and not self._filter_som_elements(goal, obs.uia_elements):
+            return frozenset(
+                {"click_som", "click_ui_element", "type_into_ui_element", "inspect_ui_elements"}
+            )
+        return frozenset()
+
     def _check_budget(self, context: _RunContext) -> None:
         self.step_verifier.check_failsafe()
         if time.monotonic() >= context.deadline:
             raise TimeoutError("Истекло время выполнения задачи.")
 
-    @staticmethod
     def _finish(
+        self,
         params: dict[str, Any],
         obs: _Observation,
         context: _RunContext,
@@ -663,13 +762,71 @@ class ReActEngine:
             return _Outcome("needs_input", summary or "Уточните, как продолжить задачу.")
         if params.get("success") is not True:
             return _Outcome("blocked", summary or "Подтверждение результата не получено.")
-        evidence = find_observation_evidence(str(params.get("evidence", "")), obs.evidence)
+        resumed_action = any(
+            step.get("tool") not in _READ_ONLY_TOOLS
+            for step in context.steps[: context.resumed_steps]
+        )
+        new_progress = any(
+            step.get("progress") and step.get("tool") not in _READ_ONLY_TOOLS
+            for step in context.steps[context.resumed_steps:]
+        )
+        if resumed_action and not (new_progress or context.awaiting_visual_confirmation):
+            context.hint = (
+                "Сохранены промежуточные шаги. Выполни оставшуюся часть цели, "
+                "проверь изменение и только затем подтверждай итог."
+            )
+            return None
+        citation = str(params.get("evidence", ""))
+        evidence = find_observation_evidence(citation, obs.evidence)
+        if evidence is None or context.awaiting_visual_confirmation:
+            evidence = self._verify_visual_citation(citation, obs, context)
+        resume_observation = context.resume_observation
+        if resumed_action and resume_observation is not None and evidence is not None:
+            previous = find_observation_evidence(citation, resume_observation.evidence)
+            if evidence.kind == "vision" and previous is None:
+                previous = self._verify_visual_citation(citation, resume_observation, context)
+            if previous is not None:
+                if context.awaiting_visual_confirmation:
+                    return _Outcome(
+                        "blocked", "После действия виден прежний результат. Проверьте окно."
+                    )
+                context.hint = "Эта строка уже была видна при продолжении. Проверь новый итог."
+                return None
+        if context.awaiting_visual_confirmation:
+            if evidence is None or evidence.kind != "vision":
+                return None
+            if self.checkpoint_store is not None and context.checkpoint_id is not None:
+                self.checkpoint_store.verified(context.checkpoint_id, context.steps[-1])
+            context.awaiting_visual_confirmation = False
         if evidence is None:
             context.hint = (
                 "Итог пока не подтверждён. Укажи дословную цитату из актуального состояния."
             )
             return None
         return _Outcome("succeeded", summary or evidence.detail, evidence)
+
+    def _verify_visual_citation(
+        self, citation: str, obs: _Observation, context: _RunContext
+    ) -> GoalEvidence | None:
+        """Сверяет дословную строку с отдельным чтением области целевого окна."""
+        normalized = " ".join(citation.split()).casefold()
+        read_frame = getattr(self.llm_client, "transcribe_visible_text", None)
+        if not (obs.image_b64 and obs.image_region and callable(read_frame)):
+            return None
+        if not 4 <= len(normalized) <= 120:
+            return None
+        started = time.perf_counter()
+        transcript = read_frame(
+            obs.image_b64, cancelled=self.failsafe_monitor.is_interrupted, deadline=context.deadline
+        )
+        context.record("verification", started)
+        self._check_budget(context)
+        if self._focus_changed(obs) or not isinstance(transcript, str):
+            return None
+        for line in transcript.splitlines():
+            if " ".join(line.split()).casefold() == normalized:
+                return GoalEvidence("vision", line.strip())
+        return None
 
     @staticmethod
     def _target_bound(tool: str) -> bool:
@@ -699,8 +856,14 @@ class ReActEngine:
                     context.hint = "Активное окно изменилось. Проверь итог на новом наблюдении."
                     break
                 return self._finish(params, obs, context)
+            if context.awaiting_visual_confirmation:
+                break
             if tool == "click_screen" and obs.image_region is not None:
-                params = self._resolve_screen_click(params, obs.image_region)
+                resolved = self._resolve_screen_click(params, obs.image_region)
+                if resolved is None:
+                    context.hint = "Координаты вне кадра. Укажи точку внутри целевого окна."
+                    break
+                params = resolved
             if not self._can_act(tool, params, obs, context, batch_pos):
                 break
             if tool in {
@@ -731,7 +894,10 @@ class ReActEngine:
                 context,
                 callback,
                 expected_focus,
+                obs.image_region if tool in {"click_screen", "click_som"} else None,
             )
+            if result.success and tool in {"open_application", "open_url", "window_control"}:
+                context.visual_focus = None
             if result.error == "safety_gate_blocked":
                 return _Outcome("blocked", result.output)
             if loop or not result.success:
@@ -747,16 +913,36 @@ class ReActEngine:
             and self.step_verifier.foreground_id() != obs.foreground_id
         )
 
+    def _visual_point_in_window(self, tool: str, params: dict[str, Any], hwnd: int) -> bool:
+        try:
+            if tool == "click_som":
+                mark = self.som_annotator.get_element(int(params.get("mark_id", 0)))
+                if mark is None:
+                    return False
+                point = (mark.global_x, mark.global_y)
+            else:
+                point = (int(params["x"]), int(params["y"]))
+            return visual_target_matches_window(point, hwnd)
+        except (KeyError, TypeError, ValueError):
+            return False
+
     @staticmethod
-    def _resolve_screen_click(params: dict[str, Any], region: MonitorInfo) -> dict[str, Any]:
-        x, y = norm_to_screen(
-            int(params.get("x", 0)),
-            int(params.get("y", 0)),
-            region.width - 1,
-            region.height - 1,
-            left=region.left,
-            top=region.top,
-        )
+    def _resolve_screen_click(
+        params: dict[str, Any], region: MonitorInfo
+    ) -> dict[str, Any] | None:
+        x, y = params.get("x"), params.get("y")
+        if type(x) is not int or type(y) is not int:
+            return None
+        if params.get("normalized") is False:
+            if not (0 <= x < region.width and 0 <= y < region.height):
+                return None
+            x, y = region.left + x, region.top + y
+        else:
+            if not (0 <= x <= 1000 and 0 <= y <= 1000):
+                return None
+            x, y = norm_to_screen(
+                x, y, region.width - 1, region.height - 1, left=region.left, top=region.top
+            )
         return {**params, "x": x, "y": y, "normalized": False, "monitor_index": region.index}
 
     def _can_act(
@@ -775,6 +961,9 @@ class ReActEngine:
             return False
         if self._target_bound(tool) and self._focus_changed(obs):
             context.hint = "Активное окно изменилось. Проверь цель на новом наблюдении."
+            return False
+        if tool in {"click_screen", "click_som"} and obs.image_b64 is None:
+            context.hint = "Кадр окна недоступен. Не угадывай координаты."
             return False
         if tool in {"click_screen", "click_som"} and obs.image_region is not None:
             if self._window_region(obs.foreground_id, obs.monitor) != obs.image_region:
@@ -814,6 +1003,11 @@ class ReActEngine:
                 if not self._extend_budget(context):
                     break
             self.step_verifier.check_failsafe()
+            if (
+                context.visual_focus is not None
+                and context.visual_focus != self.step_verifier.foreground_id()
+            ):
+                return _Outcome("blocked", "Активное окно изменилось. Продолжение остановлено.")
             self._emit_event(
                 callback,
                 AgentStepEvent(
@@ -822,9 +1016,14 @@ class ReActEngine:
             )
             started = time.perf_counter()
             obs = self._observe(context.escalated, goal=goal)
+            if context.visual_focus is not None and context.visual_focus != obs.foreground_id:
+                return _Outcome("blocked", "Активное окно изменилось. Продолжение остановлено.")
+            if obs.image_b64 is not None:
+                context.visual_focus = obs.foreground_id
             context.record("observation", started)
             context.app_context = obs.app_context
             if step_idx == 1 and context.resumed_steps:
+                context.resume_observation = obs
                 previous = context.steps[context.resumed_steps - 1].get("foreground_after")
                 if isinstance(previous, int) and obs.foreground_id != previous:
                     return _Outcome(
@@ -976,6 +1175,11 @@ class ReActEngine:
                 context.checkpoint_id = resume_id
                 context.steps = checkpoint.steps
                 context.resumed_steps = len(checkpoint.steps)
+                if context.resumed_steps:
+                    context.hint = (
+                        "Задача возобновлена. Шаги из сохранённой истории уже выполнены. "
+                        "По текущему состоянию найди и выполни следующий незавершённый шаг цели."
+                    )
             elif (
                 clean_goal and self.checkpoint_store is not None and not is_driver_check(clean_goal)
             ):

@@ -445,6 +445,9 @@ class SettingsDialog(QDialog):
         form.addRow("Синтез речи (TTS):", self.tts_engine_combo)
 
         audio_cfg = self._data["audio"]
+        self.push_to_talk_check = QCheckBox("Одна фраза после Ctrl+Shift+Space", card)
+        self.push_to_talk_check.setChecked(audio_cfg.get("push_to_talk") is True)
+        form.addRow("Ввод по клавише:", self.push_to_talk_check)
         self.vad_threshold_spin = QDoubleSpinBox(card)
         self.vad_threshold_spin.setRange(0.10, 0.95)
         self.vad_threshold_spin.setSingleStep(0.05)
@@ -582,6 +585,7 @@ class SettingsDialog(QDialog):
         llm_cfg["autostart"] = bool(self.llm_autostart_cb.isChecked())
 
         self._data["audio"]["vad_threshold"] = round(float(self.vad_threshold_spin.value()), 2)
+        self._data["audio"]["push_to_talk"] = self.push_to_talk_check.isChecked()
         self._data["audio"]["silence_duration_ms"] = int(self.silence_ms_spin.value())
         self._data["system"]["mouse_failsafe"]["shake_threshold_pixels"] = int(
             self.shake_threshold_spin.value()

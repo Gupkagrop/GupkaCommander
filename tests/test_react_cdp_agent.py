@@ -248,6 +248,12 @@ class TestBrowserCDPBridge:
         assert summary.elements_count == 2
         assert summary.state_hash
 
+        calls_before_switch = len(fake_ws.commands)
+        resp.json.return_value[0]["webSocketDebuggerUrl"] = "ws://127.0.0.1:9222/devtools/page/2"
+        assert bridge.click_element(0) is False
+        assert bridge.type_text(1, "не вводить", press_enter=True) is False
+        assert len(fake_ws.commands) == calls_before_switch
+
     def test_minimal_rfc6455_websocket_loopback(self) -> None:
         """Проверяет реальный RFC6455 handshake и обмен JSON-фреймами поверх TCP-сокета."""
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -530,7 +536,7 @@ class TestReActEngineIntegration:
         frame = ScreenFrame(
             width=100,
             height=100,
-            rgb=b"\x00" * (100 * 100 * 3),
+            rgb=b"\x00\x40\x80\x80\x40\x00" * (100 * 100 // 2),
             dhash="1111111111111111",
             monitor_index=1,
         )
@@ -601,7 +607,7 @@ class TestReActEngineIntegration:
         screen_cap.capture_frame.return_value = ScreenFrame(
             width=200,
             height=200,
-            rgb=b"\x10" * (200 * 200 * 3),
+            rgb=b"\x00\x40\x80\x80\x40\x00" * (200 * 200 // 2),
             dhash="2222222222222222",
             monitor_index=1,
         )
@@ -682,7 +688,7 @@ class TestReActEngineIntegration:
         screen_cap.capture_frame.return_value = ScreenFrame(
             width=200,
             height=200,
-            rgb=b"\x10" * (200 * 200 * 3),
+            rgb=b"\x00\x40\x80\x80\x40\x00" * (200 * 200 // 2),
             dhash="3333333333333333",
             monitor_index=1,
         )

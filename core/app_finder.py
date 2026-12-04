@@ -465,13 +465,13 @@ class AppFinder:
             self.scan(force=False)
 
         resolved_query = self.resolve_alias(clean_query)
-        exact_apps = self._find_exact_app(clean_query, resolved_query)
-        if exact_apps:
-            return exact_apps
-
         builtin_apps = self._find_builtin_app(clean_query, resolved_query)
         if builtin_apps:
             return builtin_apps
+
+        exact_apps = self._find_exact_app(clean_query, resolved_query)
+        if exact_apps:
+            return exact_apps
 
         scored = self._score_apps(clean_query, resolved_query, threshold)
         if scored:

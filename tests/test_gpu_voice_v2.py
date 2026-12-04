@@ -502,6 +502,7 @@ class TestLlamaServerManagerDualGPU:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Проверка запуска VLM+TTS на 8 ГБ VRAM и VLM-only на < 6.5 ГБ VRAM."""
+        monkeypatch.delenv("LLAMA_ARG_CACHE_RAM", raising=False)
         monkeypatch.setattr("core.bootstrap.shutil.which", lambda _name: None)
         monkeypatch.setattr("core.bootstrap.get_bundle_root", lambda: tmp_path / "bundle")
 
@@ -572,8 +573,11 @@ class TestLlamaServerManagerDualGPU:
             assert "--image-min-tokens" in vlm_cmd
             assert "--jinja" in vlm_cmd
             assert "8080" in vlm_cmd
+            vlm_env = mock_popen.call_args_list[0].kwargs["env"]
+            assert vlm_env["LLAMA_ARG_CACHE_RAM"] == "512"
 
             tts_cmd = mock_popen.call_args_list[1].args[0]
+            assert "env" not in mock_popen.call_args_list[1].kwargs
             assert "8081" in tts_cmd
             assert "--tts-lang" in tts_cmd and "ru" in tts_cmd
 
@@ -581,6 +585,7 @@ class TestLlamaServerManagerDualGPU:
             assert all(p.terminate.called for p in procs)
 
         # 2. При < 6.5 ГБ VRAM запускается ТОЛЬКО VLM (:8080), TTS -> Piper
+        monkeypatch.setenv("LLAMA_ARG_CACHE_RAM", "1024")
         mock_popen_low = MagicMock(side_effect=_fake_popen)
         guard_4gb = VRAMBudgetGuard(
             vram_probe=lambda: VRAMStatus(gpu_available=True, total_mb=4096, free_mb=3500)
@@ -600,6 +605,7 @@ class TestLlamaServerManagerDualGPU:
             )
             assert mgr_low.start() is True
             assert mock_popen_low.call_count == 1
+            assert mock_popen_low.call_args.kwargs["env"]["LLAMA_ARG_CACHE_RAM"] == "1024"
             assert mgr_low.is_running_managed() is True
             assert mgr_low.is_tts_running_managed() is False
 

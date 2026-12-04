@@ -29,7 +29,7 @@ from core.consent import (
 from core.failsafe import FailSafeMonitor, get_failsafe_monitor, safe_execution
 from core.memory.memory_manager import MemoryManager
 from core.os_controller import OSController
-from core.uia.uia_controller import UIAutomationManager
+from core.uia.uia_controller import UIAutomationManager, verify_text_entry
 from core.vision.monitor_manager import MonitorManager
 from core.vision.som_annotator import SoMAnnotator
 from core.vision.vision_agent import VisionAgent
@@ -226,12 +226,15 @@ AGENT_TOOL_SCHEMAS: list[dict[str, Any]] = [
     ),
     _tool_schema(
         "click_screen",
-        "Клик мышью по координатам экрана.",
+        "Клик мышью по точке на текущем кадре. По умолчанию координаты 0–1000.",
         {
             "x": {"type": "integer", "description": "Координата X."},
             "y": {"type": "integer", "description": "Координата Y."},
             "button": {"type": "string", "enum": ["left", "right", "middle"]},
-            "normalized": {"type": "boolean", "description": "True для [0..1000] координат."},
+            "normalized": {
+                "type": "boolean",
+                "description": "True для шкалы 0–1000. False для пикселей от угла кадра.",
+            },
             "monitor_index": {"type": "integer", "description": "Индекс монитора (опционально)."},
         },
         ["x", "y"],
@@ -402,9 +405,18 @@ class ToolRegistry:
 
         return True, ""
 
-    def execute(self, tool_name: str, params: dict[str, Any] | None = None) -> ToolExecutionResult:
+    def execute(
+        self,
+        tool_name: str,
+        params: dict[str, Any] | None = None,
+        *,
+        expected_window: int | None = None,
+    ) -> ToolExecutionResult:
         """Исполняет инструмент по имени с проверками безопасности и усечением вывода."""
         args = dict(params or {})
+        args.pop("_expected_window", None)
+        if expected_window is not None:
+            args["_expected_window"] = expected_window
         engine = self.infer_engine(tool_name)
         handler = self._handlers.get(tool_name)
         if handler is None:
@@ -702,8 +714,13 @@ class ToolRegistry:
             return self._result(
                 "type_into_ui_element", False, f"Не удалось ввести текст в «{name}»."
             )
-        value = self.uia_manager.read_element_value(name, window_title=win)
-        if isinstance(old_value, str) and isinstance(value, str) and value == old_value + text:
+        uia = self.uia_manager
+        if verify_text_entry(
+            lambda: uia.read_element_value(name, window_title=win),
+            old_value,
+            text,
+            self.failsafe_monitor,
+        ):
             message = f"Новое значение поля «{name}» подтверждено через UIA."
             result = self._result("type_into_ui_element", True, message)
             return dataclasses.replace(result, evidence=GoalEvidence("uia", message))
@@ -741,18 +758,32 @@ class ToolRegistry:
             return self._result(
                 "click_som", False, f"Метка SoM [{mark_id}] не найдена в последнем кадре."
             )
+        click_guard = self._visual_click_guard(params)
         ok = self.vision_agent.click_at(
             som_el.global_x,
             som_el.global_y,
             normalized=False,
             verify_change=False,
             monitor_index=som_el.monitor_index,
+            **click_guard,
         )
+        if not ok and click_guard:
+            return self._result(
+                "click_som",
+                False,
+                "Целевое окно изменилось перед кликом.",
+                error="safety_gate_blocked",
+            )
         return self._result(
             "click_som",
             ok,
             f"SoM клик [{mark_id}] '{som_el.name}' @ ({som_el.global_x}, {som_el.global_y}).",
         )
+
+    @staticmethod
+    def _visual_click_guard(params: dict[str, Any]) -> dict[str, Any]:
+        hwnd = params.get("_expected_window")
+        return {"expected_window": hwnd} if isinstance(hwnd, int) else {}
 
     def _tool_click_screen(self, params: dict[str, Any]) -> ToolExecutionResult:
         if self.vision_agent is None:
@@ -763,6 +794,7 @@ class ToolRegistry:
         normalized = bool(params.get("normalized", True))
         mon_raw = params.get("monitor_index")
         monitor_index = int(mon_raw) if mon_raw is not None else None
+        click_guard = self._visual_click_guard(params)
         ok = self.vision_agent.click_at(
             x,
             y,
@@ -770,7 +802,15 @@ class ToolRegistry:
             verify_change=False,
             normalized=normalized,
             monitor_index=monitor_index,
+            **click_guard,
         )
+        if not ok and click_guard:
+            return self._result(
+                "click_screen",
+                False,
+                "Целевое окно изменилось перед кликом.",
+                error="safety_gate_blocked",
+            )
         return self._result("click_screen", ok, f"Клик ({x}, {y}) [normalized={normalized}].")
 
     def _tool_type_text(self, params: dict[str, Any]) -> ToolExecutionResult:

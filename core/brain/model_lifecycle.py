@@ -240,27 +240,39 @@ class ModelLifecycle:
             assert model is not None
             status = ModelStatus(ModelState.LOADING, backend, binary, model.name)
             loaded = self._load_backend(status)
-            if loaded is not None and not self._closed.is_set():
+            if self._closed.is_set():
+                self._manager.stop()
+                return
+            if loaded.state == ModelState.READY:
                 self._preferred = backend, binary
+                if reasons:
+                    self._remember_fallback(backend, binary)
                 self._publish(replace(loaded, detail=" ".join(reasons)))
                 with self._condition:
                     self._schedule_idle()
                 self._manager.start_tts(cancelled=self._closed.is_set)
                 return
             self._manager.stop()
-            reasons.append(f"{backend}: запуск или прогрев не завершён.")
+            reasons.append(f"{backend} ({binary.parent.name}): {loaded.detail}")
         detail = " ".join(reasons) or "Установите движок llama.cpp и веса локальной модели."
         self._publish(ModelStatus(ModelState.ERROR, detail=detail))
 
-    def _load_backend(self, status: ModelStatus) -> ModelStatus | None:
+    def _remember_fallback(self, backend: str, binary: Path) -> None:
+        """Сохраняет рабочий резервный движок после подтверждённого прогрева."""
+        try:
+            save_preferred_backend(self._manager.bin_dir, backend, binary)
+        except (OSError, ValueError) as exc:
+            logger.debug("Не удалось сохранить резервный движок: %s", exc)
+
+    def _load_backend(self, status: ModelStatus) -> ModelStatus:
         self._publish(status)
         assert status.binary is not None
         started = time.monotonic()
         if not self._manager.start_model(status.binary, self._closed.is_set):
-            return None
+            return replace(status, state=ModelState.ERROR, detail="Сервер не стал готов.")
         layers = self._manager.gpu_layers_loaded()
         if status.backend in {"cuda", "vulkan"} and layers == 0:
-            return None
+            return replace(status, state=ModelState.ERROR, detail="Слои GPU не загружены.")
         status = replace(
             status,
             state=ModelState.WARMING,
@@ -272,8 +284,10 @@ class ModelLifecycle:
         started = time.monotonic()
         try:
             self._warmup()
-        except (requests.RequestException, ValueError, KeyError, IndexError):
-            return None
+        except requests.Timeout:
+            return replace(status, state=ModelState.ERROR, detail="Прогрев превысил таймаут.")
+        except (requests.RequestException, ValueError, KeyError, IndexError, TypeError):
+            return replace(status, state=ModelState.ERROR, detail="Ошибка ответа на прогрев.")
         return replace(
             status,
             state=ModelState.READY,

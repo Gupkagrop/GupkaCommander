@@ -18,6 +18,7 @@ import socket
 import ssl
 import struct
 from collections.abc import Callable, Sequence
+from contextlib import closing
 from typing import Any, Protocol
 from urllib.parse import urlparse
 
@@ -32,6 +33,7 @@ _MAX_TEXT_LEN = 80
 _INSPECT_DOM_JS = """
 (() => {
   const maxEl = %d;
+  const remember = %s;
   const selector = [
     'a[href]', 'button', 'input', 'textarea', 'select',
     '[role="button"]', '[role="link"]', '[role="textbox"]',
@@ -41,7 +43,7 @@ _INSPECT_DOM_JS = """
   const vw = window.innerWidth || document.documentElement.clientWidth || 1920;
   const vh = window.innerHeight || document.documentElement.clientHeight || 1080;
   const results = [];
-  window.__gupkaElements = [];
+  if (remember) window.__gupkaElements = [];
 
   for (const el of nodes) {
     if (results.length >= maxEl) break;
@@ -54,8 +56,7 @@ _INSPECT_DOM_JS = """
     if (el.disabled) continue;
 
     const idx = results.length;
-    window.__gupkaElements.push(el);
-    el.setAttribute('data-gupka-idx', String(idx));
+    if (remember) window.__gupkaElements.push(el);
 
     const tag = (el.tagName || '').toLowerCase();
     const rawText = (el.innerText || el.value || el.textContent || '').replace(/\\s+/g, ' ').trim();
@@ -364,6 +365,7 @@ class BrowserCDPBridge:
         )
         self._last_elements: list[DOMElement] = []
         self._last_manifest: str = ""
+        self._observed_ws_url: str | None = None
 
     @property
     def base_url(self) -> str:
@@ -410,16 +412,21 @@ class BrowserCDPBridge:
         if not pages:
             return None
 
-        for page in pages:
-            url = str(page.get("url", ""))
-            ws_url = str(page.get("webSocketDebuggerUrl", "")).strip()
-            if ws_url and not url.startswith(("devtools://", "chrome-extension://")):
-                return ws_url
-
-        for page in pages:
-            ws_url = str(page.get("webSocketDebuggerUrl", "")).strip()
-            if ws_url:
-                return ws_url
+        urls = [
+            ws_url
+            for page in pages
+            if not str(page.get("url", "")).startswith(("devtools://", "chrome-extension://"))
+            and (ws_url := str(page.get("webSocketDebuggerUrl") or "").strip())
+        ]
+        if len(urls) == 1:
+            return urls[0]
+        for ws_url in urls:
+            try:
+                with closing(self._ws_factory(ws_url, self.timeout)) as ws:
+                    if self._evaluate_on(ws, "document.hasFocus()") is True:
+                        return ws_url
+            except (OSError, RuntimeError, ValueError):
+                continue
         return None
 
     def send_cdp(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -436,7 +443,17 @@ class BrowserCDPBridge:
 
     def evaluate_js(self, expression: str, return_by_value: bool = True) -> Any:
         """Выполняет JavaScript на активной вкладке через Runtime.evaluate."""
-        res = self.send_cdp(
+        ws_url = self.get_active_ws_url()
+        if not ws_url:
+            raise ConnectionError("Активная вкладка Chrome/Edge CDP недоступна")
+        with closing(self._ws_factory(ws_url, self.timeout)) as ws:
+            return self._evaluate_on(ws, expression, return_by_value)
+
+    @staticmethod
+    def _evaluate_on(
+        ws: CDPWebSocketProtocol, expression: str, return_by_value: bool = True
+    ) -> Any:
+        res = ws.send_command(
             "Runtime.evaluate",
             {
                 "expression": expression,
@@ -482,11 +499,19 @@ class BrowserCDPBridge:
             center_y=int(raw.get("center_y", rect[1] + rect[3] // 2)),
         )
 
-    def inspect_dom(self, max_elements: int = 80) -> list[DOMElement]:
+    def inspect_dom(self, max_elements: int = 80, *, remember: bool = True) -> list[DOMElement]:
         """Инспектирует видимые интерактивные элементы DOM и обновляет манифест."""
         limit = max(1, min(200, max_elements))
+        if remember:
+            self._observed_ws_url = None
+            self._last_elements = []
+            self._last_manifest = ""
         try:
-            raw_list = self.evaluate_js(_INSPECT_DOM_JS % limit)
+            ws_url = self.get_active_ws_url()
+            if not ws_url:
+                return []
+            with closing(self._ws_factory(ws_url, self.timeout)) as ws:
+                raw_list = self._evaluate_on(ws, _INSPECT_DOM_JS % (limit, json.dumps(remember)))
         except Exception as exc:
             logger.debug("Ошибка inspect_dom: %s", exc)
             return []
@@ -495,73 +520,61 @@ class BrowserCDPBridge:
             return []
 
         elements = [self._parse_dom_element(item) for item in raw_list if isinstance(item, dict)]
-        self._last_elements = list(elements)
-        self._last_manifest = self.format_manifest(elements)
+        if remember:
+            self._last_elements = list(elements)
+            self._last_manifest = self.format_manifest(elements)
+            self._observed_ws_url = ws_url
         return elements
 
-    def _resolve_element(self, index: int) -> DOMElement | None:
-        """Ищет элемент по индексу в кэше или переинспектирует DOM."""
-        for el in self._last_elements:
-            if el.index == index:
-                return el
-        refreshed = self.inspect_dom()
-        for el in refreshed:
-            if el.index == index:
-                return el
+    def _observed_target(self, index: int) -> str | None:
+        if any(el.index == index for el in self._last_elements):
+            current = self.get_active_ws_url()
+            if current == self._observed_ws_url:
+                return current
         return None
 
     def click_element(self, index: int) -> bool:
         """Кликает по интерактивному элементу DOM с указанным индексом."""
-        if index < 0:
+        ws_url = self._observed_target(index)
+        if not ws_url:
             return False
 
         js_prepare = (
             f"(() => {{"
-            f"  const el = (window.__gupkaElements && window.__gupkaElements[{index}])"
-            f"    || document.querySelector('[data-gupka-idx=\"{index}\"]');"
-            f"  if (!el) return null;"
+            f"  const el = window.__gupkaElements?.[{index}];"
+            f"  if (!el?.isConnected || el.disabled) return null;"
             f"  el.scrollIntoView({{block: 'center', inline: 'center'}});"
             f"  const r = el.getBoundingClientRect();"
             f"  const cx = Math.round(r.left + r.width / 2);"
             f"  const cy = Math.round(r.top + r.height / 2);"
+            f"  if (!el.contains(document.elementFromPoint(cx, cy))) return null;"
             f"  return {{x: cx, y: cy}};"
             f"}})()"
         )
         try:
-            coords = self.evaluate_js(js_prepare)
-            if isinstance(coords, dict) and "x" in coords and "y" in coords:
-                cx = int(coords["x"])
-                cy = int(coords["y"])
-                self._dispatch_mouse_click(cx, cy)
+            with closing(self._ws_factory(ws_url, self.timeout)) as ws:
+                coords = self._evaluate_on(ws, js_prepare)
+                if not isinstance(coords, dict) or "x" not in coords or "y" not in coords:
+                    return False
+                self._dispatch_mouse_click(ws, int(coords["x"]), int(coords["y"]))
                 return True
-
-            cached = self._resolve_element(index)
-            if cached is not None and (cached.center_x > 0 or cached.center_y > 0):
-                self._dispatch_mouse_click(cached.center_x, cached.center_y)
-                return True
-
-            fallback_js = (
-                f"(() => {{ const el = document.querySelector('[data-gupka-idx=\"{index}\"]');"
-                f" if (!el) return false; el.click(); return true; }})()"
-            )
-            return bool(self.evaluate_js(fallback_js))
         except Exception as exc:
             logger.debug("Ошибка click_element(%d): %s", index, exc)
             return False
 
-    def _dispatch_mouse_click(self, x: int, y: int) -> None:
+    def _dispatch_mouse_click(self, ws: CDPWebSocketProtocol, x: int, y: int) -> None:
         """Отправляет доверенный клик мыши через CDP Input.dispatchMouseEvent."""
-        self.send_cdp("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
-        self.send_cdp(
+        ws.send_command("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+        ws.send_command(
             "Input.dispatchMouseEvent",
             {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1},
         )
-        self.send_cdp(
+        ws.send_command(
             "Input.dispatchMouseEvent",
             {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1},
         )
 
-    def _dispatch_enter_key(self) -> None:
+    def _dispatch_enter_key(self, ws: CDPWebSocketProtocol) -> None:
         """Нажимает клавишу Enter через CDP Input.dispatchKeyEvent."""
         enter_params: dict[str, Any] = {
             "key": "Enter",
@@ -569,20 +582,21 @@ class BrowserCDPBridge:
             "windowsVirtualKeyCode": 13,
             "nativeVirtualKeyCode": 13,
         }
-        self.send_cdp("Input.dispatchKeyEvent", {"type": "keyDown", **enter_params})
-        self.send_cdp("Input.dispatchKeyEvent", {"type": "keyUp", **enter_params})
+        ws.send_command("Input.dispatchKeyEvent", {"type": "keyDown", **enter_params})
+        ws.send_command("Input.dispatchKeyEvent", {"type": "keyUp", **enter_params})
 
     def type_text(self, index: int, text: str, press_enter: bool = False) -> bool:
         """Вводит текст в DOM-элемент по индексу и опционально нажимает Enter."""
-        if index < 0:
+        ws_url = self._observed_target(index)
+        if not ws_url:
             return False
 
         safe_text_json = json.dumps(text, ensure_ascii=False)
         js_focus_and_set = (
             f"(() => {{"
-            f"  const el = (window.__gupkaElements && window.__gupkaElements[{index}])"
-            f"    || document.querySelector('[data-gupka-idx=\"{index}\"]');"
-            f"  if (!el) return false;"
+            f"  const el = window.__gupkaElements?.[{index}];"
+            f"  if (!el?.isConnected || el.disabled || el.readOnly) return false;"
+            f"  if (!('value' in el)) return false;"
             f"  el.scrollIntoView({{block: 'center', inline: 'center'}});"
             f"  el.focus();"
             f"  if ('value' in el) {{"
@@ -594,12 +608,12 @@ class BrowserCDPBridge:
             f"}})()"
         )
         try:
-            focused = bool(self.evaluate_js(js_focus_and_set))
-            if not focused:
-                return False
-            if press_enter:
-                self._dispatch_enter_key()
-            return True
+            with closing(self._ws_factory(ws_url, self.timeout)) as ws:
+                if not self._evaluate_on(ws, js_focus_and_set):
+                    return False
+                if press_enter:
+                    self._dispatch_enter_key(ws)
+                return True
         except Exception as exc:
             logger.debug("Ошибка type_text(%d): %s", index, exc)
             return False
@@ -628,7 +642,7 @@ class BrowserCDPBridge:
             logger.debug("Ошибка scroll: %s", exc)
             return False
 
-    def get_page_summary(self, max_elements: int = 80) -> PageSummary:
+    def get_page_summary(self, max_elements: int = 80, *, remember: bool = True) -> PageSummary:
         """Возвращает URL, заголовок, число элементов, компактный манифест и state_hash."""
         try:
             meta = self.evaluate_js(
@@ -639,7 +653,7 @@ class BrowserCDPBridge:
         except Exception:
             url, title = "", ""
 
-        elements = self.inspect_dom(max_elements=max_elements)
+        elements = self.inspect_dom(max_elements=max_elements, remember=remember)
         manifest = self.format_manifest(elements)
         digest = hashlib.sha1(f"{url}|{title}|{manifest}".encode()).hexdigest()[:16]
         return PageSummary(

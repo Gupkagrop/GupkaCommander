@@ -55,13 +55,14 @@ from core.routing.intent_router import ExecutionTier, Intent, IntentRouter, Rout
 from core.routing.jev import suggest_application
 from core.task_trace import TaskTrace
 from core.uia import UIAutomationManager
+from core.uia.uia_controller import verify_text_entry
 from core.vision.screen_capture import ScreenCapture
 from core.vision.som_annotator import SoMAnnotator
 from core.vision.vision_agent import ActionFailedError, VisionAgent
 from core.voice.sentence_streamer import SentenceAccumulator
 from core.voice.voice_pipeline import PipelineState, VoicePipeline
 from gui.consent_dialog import ConsentDialogBridge
-from gui.hotkey_manager import HotkeyManager
+from gui.hotkey_manager import MOD_CONTROL, MOD_SHIFT, HotkeyManager
 from gui.spotlight_bar import SpotlightBar
 from gui.tray_icon import TrayManager
 from gui.visible_latency import FirstVisibleResponse
@@ -113,6 +114,7 @@ class VoiceBridge(QObject):
     """
 
     transcription_received = Signal(str)
+    tagged_transcription_received = Signal(str, int)
     state_changed = Signal(str)
     audio_level_received = Signal(float)
     chat_message_requested = Signal(str, str, str)
@@ -280,7 +282,7 @@ class GupkaCommanderApp(QObject):
         # 3. Голосовой конвейер (с подавлением акустического эха при воспроизведении TTS)
         self.enable_voice = enable_voice
         self.voice_pipeline = voice_pipeline or VoicePipeline.from_settings(
-            on_transcription=self._on_voice_transcription,
+            on_tagged_transcription=self.voice_bridge.tagged_transcription_received.emit,
             on_state_changed=self._on_voice_state_changed,
             on_audio_level=self._on_audio_level,
             echo_guard=True,
@@ -291,6 +293,10 @@ class GupkaCommanderApp(QObject):
         self._consent_dialog = ConsentDialogBridge(self.failsafe_monitor.is_aborted)
         self.tray_manager = tray_manager or TrayManager()
         self.hotkey_manager = hotkey_manager or HotkeyManager()
+        self._voice_hotkey = HotkeyManager(
+            modifiers=MOD_CONTROL | MOD_SHIFT, pynput_shortcut="<ctrl>+<shift>+<space>"
+        )
+        self._voice_hotkey.hotkey_pressed.connect(self._arm_voice_capture)
 
         self.enable_hotkey = enable_hotkey
         self.enable_tray = enable_tray
@@ -398,6 +404,7 @@ class GupkaCommanderApp(QObject):
         """Связывание сигналов и слотов между ядром, голосом и интерфейсом."""
         # Мост голоса и фонового воркера -> GUI
         self.voice_bridge.transcription_received.connect(self.handle_transcription)
+        self.voice_bridge.tagged_transcription_received.connect(self._handle_tagged_transcription)
         self.voice_bridge.state_changed.connect(self.spotlight_bar.set_pipeline_state)
         self.voice_bridge.state_changed.connect(self.tray_manager.set_state)
         self.voice_bridge.audio_level_received.connect(self._on_ui_audio_level)
@@ -586,6 +593,8 @@ class GupkaCommanderApp(QObject):
 
         voice_active = bool(self.enable_voice) and not is_muted
         voice_mode = "Голос" if voice_active else "Без звука"
+        if voice_active and getattr(self.voice_pipeline, "push_to_talk", False) is True:
+            voice_mode = "По клавише"
 
         try:
             self.spotlight_bar.update_context_chips(
@@ -609,6 +618,8 @@ class GupkaCommanderApp(QObject):
     def _stop_aborted_audio(self) -> None:
         interrupted = self.failsafe_monitor.is_interrupted() is True
         if interrupted and not self._abort_audio_handled:
+            if isinstance(self.voice_pipeline, VoicePipeline):
+                self.voice_pipeline.cancel_voice_capture()
             self.voice_pipeline.stop_speaking()
         self._abort_audio_handled = interrupted
 
@@ -663,9 +674,12 @@ class GupkaCommanderApp(QObject):
         """Возвращает SpotlightBar из режима AgentMiniBar в полноценный Deck."""
         self.voice_bridge.agent_progress_changed.emit(False, 0, 0, "", "")
 
-    def _on_voice_transcription(self, text: str) -> None:
-        """Коллбэк из фонового потока VoicePipeline при распознавании речи."""
-        self.voice_bridge.transcription_received.emit(text)
+    def _handle_tagged_transcription(self, text: str, generation: int) -> None:
+        """Отбрасывает результат, отменённый до его доставки в интерфейс."""
+        self._stop_aborted_audio()
+        if isinstance(self.voice_pipeline, VoicePipeline):
+            if self.voice_pipeline.accepts_transcription(generation):
+                self.handle_transcription(text)
 
     def _on_voice_state_changed(self, state: PipelineState) -> None:
         """Коллбэк из фонового потока VoicePipeline при смене состояния."""
@@ -1494,8 +1508,12 @@ class GupkaCommanderApp(QObject):
         if action in ("type", "type_text", "type_into_element"):
             before = self.uia_manager.read_element_value(elem, window_title=win)
             if self.uia_manager.type_into_element(elem, txt, window_title=win):
-                after = self.uia_manager.read_element_value(elem, window_title=win)
-                if not isinstance(before, str) or after != before + txt:
+                if not verify_text_entry(
+                    lambda: self.uia_manager.read_element_value(elem, window_title=win),
+                    before,
+                    txt,
+                    self.failsafe_monitor,
+                ):
                     return (
                         f"Ввод отправлен в поле «{elem}». Прочитать ожидаемое значение не удалось."
                     )
@@ -2115,11 +2133,27 @@ class GupkaCommanderApp(QObject):
         if new_tts == "piper" and new_tts != prev_tts:
             self._prepare_voice()
 
+        self._sync_voice_hotkey()
         self._refresh_context_chips()
 
     def _prepare_voice(self) -> None:
         if type(self.voice_pipeline) is VoicePipeline:
             threading.Thread(target=self.voice_pipeline.prepare_tts, daemon=True).start()
+
+    def _arm_voice_capture(self) -> None:
+        if isinstance(self.voice_pipeline, VoicePipeline):
+            self.voice_pipeline.arm_voice_capture()
+
+    def _sync_voice_hotkey(self) -> None:
+        if (
+            self.enable_hotkey
+            and self.enable_voice
+            and isinstance(self.voice_pipeline, VoicePipeline)
+            and getattr(self.voice_pipeline, "push_to_talk", False) is True
+        ):
+            self._voice_hotkey.start()
+        elif self._voice_hotkey.is_active:
+            self._voice_hotkey.stop()
 
     def _start_llama_servers(self) -> None:
         """Запускает VLM (:8080) и Qwen3-TTS (:8081) под контролем VRAMBudgetGuard."""
@@ -2156,6 +2190,7 @@ class GupkaCommanderApp(QObject):
         # 2. Глобальные горячие клавиши (Alt+Space)
         if self.enable_hotkey:
             self.hotkey_manager.start()
+            self._sync_voice_hotkey()
 
         # 3. Голосовой конвейер
         if self.enable_voice:
@@ -2206,6 +2241,7 @@ class GupkaCommanderApp(QObject):
 
         if self.enable_hotkey:
             try:
+                self._voice_hotkey.stop()
                 self.hotkey_manager.stop()
             except Exception as exc:
                 logger.debug("Ошибка при остановке HotkeyManager: %s", exc)

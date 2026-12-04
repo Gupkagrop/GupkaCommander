@@ -1,9 +1,57 @@
 """Регрессии подтверждения результата по данным интерфейса Windows."""
 
-from core.agent.goal_verification import driver_status
-from core.agent.react_loop import ReActEngine
+import time
+from unittest.mock import MagicMock, patch
+
+from core.agent.goal_verification import driver_status, find_app_window
+from core.agent.react_loop import ReActEngine, _Observation, _RunContext
 from core.vision.monitor_manager import MonitorInfo
 from core.vision.screen_capture import ScreenFrame
+
+
+def test_explorer_requires_a_file_window() -> None:
+    os_controller = MagicMock()
+    os_controller.list_windows.return_value = [
+        (11, "Program Manager"), (33, "Control Panel"), (22, "Documents")
+    ]
+    with (
+        patch("core.agent.goal_verification._control_panel_windows", return_value={33}),
+        patch("core.agent.goal_verification._process_image_name", return_value="explorer.exe"),
+        patch(
+            "core.agent.goal_verification.win32gui.GetClassName",
+            side_effect=["Progman", "CabinetWClass"],
+        ),
+    ):
+        assert find_app_window(os_controller, "explorer.exe") == (22, "Documents")
+
+
+def test_control_panel_requires_its_shell_namespace() -> None:
+    os_controller = MagicMock()
+    os_controller.list_windows.return_value = [(11, "Control Panel"), (22, "Панель управления")]
+    ordinary, control = MagicMock(), MagicMock()
+    ordinary.Document.Folder.Self.Path = r"C:\Control Panel"
+    ordinary.HWND = 11
+    control.Document.Folder.Self.Path = "::{26EE0668-A00A-44D7-9371-BEB064C98683}"
+    control.HWND = 22
+    with patch("core.agent.goal_verification.win32com.client.Dispatch") as dispatch:
+        dispatch.return_value.Windows.return_value = [ordinary, control]
+        assert find_app_window(os_controller, "control.exe") == (22, "Панель управления")
+
+
+def test_uwp_window_requires_matching_hosted_process() -> None:
+    controller = MagicMock()
+    controller.list_windows.return_value = [(11, "Калькулятор"), (22, "Calculator")]
+    owners = {11: "applicationframehost.exe", 22: "applicationframehost.exe",
+              12: "other.exe", 23: "calculatorapp.exe"}
+
+    def enumerate_children(hwnd: int, callback: MagicMock, arg: object) -> None:
+        callback(hwnd + 1, arg)
+
+    with (
+        patch("core.agent.goal_verification._process_image_name", side_effect=owners.__getitem__),
+        patch("core.agent.goal_verification.win32gui.EnumChildWindows", enumerate_children),
+    ):
+        assert find_app_window(controller, "CalculatorApp.exe") == (22, "Calculator")
 
 
 def test_current_driver_from_russian_nvidia_app() -> None:
@@ -14,6 +62,108 @@ def test_current_driver_from_russian_nvidia_app() -> None:
     assert result.kind == "driver"
     assert "621.40" in result.detail
     assert driver_status(["Обновлено", "Драйверы"]) is None
+
+
+def test_driver_tab_with_notification_uses_exact_accessible_name() -> None:
+    tab = "Драйверы, has notification"
+    uia = MagicMock()
+    uia.inspect_window_elements.side_effect = [
+        [{"name": tab}],
+        [{"name": "Доступно обновление"}],
+    ]
+    failsafe = MagicMock()
+    failsafe.is_interrupted.return_value = False
+    engine = ReActEngine(MagicMock(), MagicMock(), uia_manager=uia, failsafe_monitor=failsafe)
+    outcome = engine._read_driver_window(42, _RunContext(time.monotonic() + 5, 2))
+    assert outcome.status == "succeeded"
+    assert outcome.evidence is not None
+    uia.click_exact_element.assert_called_once_with(42, tab)
+
+
+def test_visual_finish_requires_matching_line_from_separate_read() -> None:
+    client = MagicMock()
+    failsafe = MagicMock()
+    failsafe.is_interrupted.return_value = False
+    engine = ReActEngine(client, MagicMock(), failsafe_monitor=failsafe)
+    region = MonitorInfo(1, 0, 0, 100, 100)
+    obs = _Observation(region, "", "", image_b64="frame", image_region=region)
+    context = _RunContext(time.monotonic() + 5, 2)
+    params = {"success": True, "evidence": "Selected: Teal"}
+
+    client.transcribe_visible_text.return_value = "Not selected: Teal"
+    assert engine._finish(params, obs, context) is None
+    client.transcribe_visible_text.return_value = "Options\nSelected: Teal"
+    result = engine._finish(params, obs, context)
+    assert result is not None
+    assert result.evidence is not None
+    assert result.evidence.kind == "vision"
+
+
+def test_resume_cannot_finish_on_the_saved_intermediate_state() -> None:
+    client = MagicMock()
+    engine = ReActEngine(client, MagicMock())
+    region = MonitorInfo(1, 0, 0, 100, 100)
+    obs = _Observation(region, "", "", image_b64="frame", image_region=region)
+    context = _RunContext(
+        time.monotonic() + 5,
+        2,
+        steps=[{"tool": "click_screen"}, {"tool": "inspect_ui_elements", "success": True}],
+        resumed_steps=1,
+    )
+    assert engine._finish({"success": True, "evidence": "Selected: Teal"}, obs, context) is None
+    assert "оставшуюся часть цели" in context.hint
+    client.transcribe_visible_text.assert_not_called()
+
+
+def test_resume_blocks_when_unverified_click_leaves_the_previous_result() -> None:
+    client = MagicMock()
+    client.transcribe_visible_text.return_value = "SELECTED: TEAL"
+    monitor = MagicMock()
+    monitor.is_interrupted.return_value = False
+    engine = ReActEngine(client, MagicMock(), failsafe_monitor=monitor)
+    region = MonitorInfo(1, 0, 0, 100, 100)
+    obs = _Observation(region, "", "", image_b64="frame", image_region=region)
+    context = _RunContext(
+        time.monotonic() + 5,
+        2,
+        steps=[{"tool": "click_screen"}, {"tool": "click_screen", "success": True}],
+        resumed_steps=1,
+        resume_observation=obs,
+        awaiting_visual_confirmation=True,
+    )
+    result = engine._finish({"success": True, "evidence": "SELECTED: TEAL"}, obs, context)
+    assert result is not None and result.status == "blocked"
+    assert context.awaiting_visual_confirmation
+
+
+def test_coordinate_click_requires_an_available_frame() -> None:
+    engine = ReActEngine(MagicMock(), MagicMock())
+    obs = _Observation(MonitorInfo(1, 0, 0, 100, 100), "", "")
+    assert not engine._can_act("click_screen", {}, obs, _RunContext(time.monotonic() + 5, 2), 0)
+
+
+def test_visual_task_stops_before_observing_a_different_window() -> None:
+    verifier = MagicMock()
+    verifier.foreground_id.return_value = 22
+    engine = ReActEngine(MagicMock(), MagicMock(), step_verifier=verifier)
+    context = _RunContext(time.monotonic() + 5, 2, visual_focus=11)
+    with patch.object(engine, "_observe") as observe:
+        outcome = engine._run_steps("Нажми кнопку на холсте", context, None)
+    assert outcome.status == "blocked"
+    observe.assert_not_called()
+
+
+def test_visual_click_checks_the_top_window_at_the_target_point() -> None:
+    engine = ReActEngine(MagicMock(), MagicMock())
+    with (
+        patch("core.agent.react_loop.win32gui.GetForegroundWindow", return_value=11),
+        patch("core.agent.react_loop.win32gui.WindowFromPoint", return_value=33) as hit,
+        patch("core.agent.react_loop.win32gui.GetAncestor", side_effect=[11, 22]),
+    ):
+        params = {"x": 100, "y": 120}
+        assert engine._visual_point_in_window("click_screen", params, 11)
+        assert not engine._visual_point_in_window("click_screen", params, 11)
+        hit.assert_called_with((100, 120))
 
 
 def test_window_crop_preserves_click_coordinates_on_secondary_monitor() -> None:
@@ -28,3 +178,17 @@ def test_window_crop_preserves_click_coordinates_on_secondary_monitor() -> None:
         "normalized": False,
         "monitor_index": 2,
     }
+
+
+def test_frame_pixel_coordinates_are_offset_and_reject_out_of_bounds() -> None:
+    region = MonitorInfo(2, -1100, 480, 720, 440)
+    assert ReActEngine._resolve_screen_click({"x": 510, "y": 175, "normalized": False}, region) == {
+        "x": -590,
+        "y": 655,
+        "normalized": False,
+        "monitor_index": 2,
+    }
+    outside = {"x": 720, "y": 5, "normalized": False}
+    assert ReActEngine._resolve_screen_click(outside, region) is None
+    assert ReActEngine._resolve_screen_click({"x": 1001, "y": 5}, region) is None
+    assert ReActEngine._resolve_screen_click({"x": 5}, region) is None

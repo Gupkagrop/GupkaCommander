@@ -69,7 +69,6 @@ class VADDetector:
         self._speech_end: bool = False
         self._silence_ms: float = 0.0
         self._last_probability: float = 0.0
-        self._custom_model_specified: bool = model_path is not None
 
         self._init_session()
 
@@ -99,29 +98,6 @@ class VADDetector:
 
         return None
 
-    def _try_init_torch_hub(self) -> bool:
-        """
-        Попытка загрузки модели Silero VAD через torch.hub при наличии torch.
-        """
-        try:
-            import torch
-
-            torch_load = getattr(torch.hub, "load")
-            model, _ = torch_load(
-                repo_or_dir="snakers4/silero-vad",
-                model="silero_vad",
-                onnx=True,
-                trust_repo=True,
-            )
-            if model is not None:
-                logger.info("Silero VAD успешно загружен через torch.hub.")
-                self._using_onnx = True
-                return True
-        except Exception as exc:
-            logger.debug("Загрузка через torch.hub не удалась: %s", exc)
-
-        return False
-
     def _init_session(self) -> None:
         """
         Инициализирует сессию ONNX Runtime с провайдером CPU или fallback.
@@ -145,11 +121,7 @@ class VADDetector:
             except Exception as exc:
                 logger.warning("Ошибка загрузки Silero VAD ONNX: %s. Проверка fallback.", exc)
 
-        # Fallback 1: попытка загрузки через torch.hub (если нет явного кастомного пути)
-        if not self._custom_model_specified and self._try_init_torch_hub():
-            return
-
-        # Fallback 2: энергетический анализ (RMS)
+        # При недоступной локальной модели используется энергетический анализ.
         self._using_onnx = False
 
     def _compute_energy_speech(self, chunk: np.ndarray) -> tuple[float, bool]:

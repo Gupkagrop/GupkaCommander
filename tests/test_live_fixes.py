@@ -179,10 +179,16 @@ def test_intent_router_youtube_notes_and_notepad() -> None:
     assert notepad_route.target == "notepad"
 
 
-def test_app_finder_notepad_prefers_builtin_over_git_release_notes(tmp_path: Path) -> None:
-    """Запрос 'блокнот'/'notepad' находит notepad.exe, а не похожий ярлык Git Release Notes."""
+@pytest.mark.parametrize(
+    ("alias", "system_name", "executable"),
+    [("блокнот", "notepad", "notepad.exe"), ("калькулятор", "calculator", "calc.exe")],
+)
+def test_app_finder_prefers_builtin_over_similar_shortcut(
+    tmp_path: Path, alias: str, system_name: str, executable: str
+) -> None:
+    """Запрос системного приложения распознаётся даже при похожих ярлыках."""
     commands_file = tmp_path / "commands.json"
-    commands_file.write_text('{"app_aliases": {"блокнот": "notepad"}}', encoding="utf-8")
+    commands_file.write_text(f'{{"app_aliases": {{"{alias}": "{system_name}"}}}}', encoding="utf-8")
 
     finder = AppFinder(cache_path=tmp_path / "cache.json", commands_path=commands_file)
     finder._apps = [
@@ -196,35 +202,52 @@ def test_app_finder_notepad_prefers_builtin_over_git_release_notes(tmp_path: Pat
             path="C:/Program Files/Google/Chrome/chrome.exe",
             source="start_menu",
         ),
+        AppInfo(name="Calculator Suite", path="Calculator Suite.lnk", source="start_menu"),
     ]
 
-    by_ru = finder.find("блокнот")
+    by_ru = finder.find(alias)
     assert len(by_ru) == 1
     assert by_ru[0].source == "builtin"
-    assert Path(by_ru[0].path).name.lower() == "notepad.exe"
+    assert Path(by_ru[0].path).name.lower() == executable
 
-    by_en = finder.find("notepad")
+    by_en = finder.find(system_name)
     assert len(by_en) == 1
     assert by_en[0].source == "builtin"
-    assert Path(by_en[0].path).name.lower() == "notepad.exe"
+    assert Path(by_en[0].path).name.lower() == executable
 
 
-def test_llama_manager_flags_and_llm_client_timeout() -> None:
-    """Проверяет флаги --image-min-tokens 1024, --jinja и таймаут LocalLLMClient 30 сек."""
+@pytest.mark.parametrize(
+    ("model_name", "min_image_tokens"),
+    [("qwen3-vl.gguf", "1024"), ("Qwen3.5-4B-Q4_K_M.gguf", "512")],
+)
+def test_llama_manager_flags_and_llm_client_timeout(model_name: str, min_image_tokens: str) -> None:
+    """Проверяет порог токенов для обоих профилей, --jinja и таймаут клиента."""
     manager = LlamaServerManager()
     cmd = manager.build_command(
         binary=Path("llama-server.exe"),
-        model=Path("qwen3-vl.gguf"),
+        model=Path(model_name),
         mmproj=Path("mmproj.gguf"),
         n_gpu_layers=-1,
         ctx_size=4096,
     )
     assert "--jinja" in cmd
     idx = cmd.index("--image-min-tokens")
-    assert cmd[idx + 1] == "1024"
+    assert cmd[idx + 1] == min_image_tokens
 
     client = LocalLLMClient()
     assert client.timeout_seconds == 30.0
+
+
+def test_cuda_thread_budget_targets_full_offload(tmp_path: Path) -> None:
+    binary = tmp_path / "llama-server.exe"
+    model = tmp_path / "Qwen3.5-4B-Q4_K_M.gguf"
+    manager = LlamaServerManager()
+    assert "--threads" not in manager.build_command(binary, model, None, 99, 8192)
+    binary.with_name("ggml-cuda.dll").touch()
+    assert "--threads" not in manager.build_command(binary, model, None, 0, 8192)
+    command = manager.build_command(binary, model, None, 99, 8192)
+    for flag in ("--threads", "--threads-batch"):
+        assert 1 <= int(command[command.index(flag) + 1]) <= 4
 
 
 def test_setup_logging_with_none_stderr_and_no_duplicates(

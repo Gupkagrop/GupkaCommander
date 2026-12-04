@@ -12,6 +12,8 @@ from collections.abc import Callable, Iterator
 from typing import Any
 
 import uiautomation as auto
+import win32api  # type: ignore[import-untyped]
+import win32con  # type: ignore[import-untyped]
 import win32gui  # type: ignore[import-untyped]
 import win32process  # type: ignore[import-untyped]
 from rapidfuzz import fuzz
@@ -20,8 +22,33 @@ from core.consent import ConsentRequiredError, ConsentTarget, request_consent, u
 from core.failsafe import FailSafeMonitor, get_failsafe_monitor, safe_execution
 from core.vision.monitor_manager import MonitorInfo
 from core.vision.screen_capture import screen_to_norm
+from core.vision.vision_agent import visual_target_matches_window
 
 logger = logging.getLogger(__name__)
+
+
+def verify_text_entry(
+    read_value: Callable[[], str | None],
+    before: str | None,
+    text: str,
+    monitor: FailSafeMonitor,
+) -> bool:
+    """Ограниченно ждёт публикации нового значения после единственного ввода."""
+    if not isinstance(before, str):
+        return False
+    expected = before + text
+    deadline = time.monotonic() + 0.35
+    while True:
+        monitor.check_abort()
+        actual = read_value()
+        monitor.check_abort()
+        if actual == expected:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or (actual is not None and actual != before):
+            return False
+        monitor.abort_event.wait(min(0.05, remaining))
+
 
 # Типы интерактивных контролов UIA для фильтрации элементов разметки SoM
 INTERACTIVE_CONTROL_TYPE_IDS: frozenset[int] = frozenset(
@@ -245,6 +272,16 @@ class UIAutomationManager:
             logger.debug("Ошибка в WindowControl fallback: %s", exc)
         return None
 
+    def _find_native_window(self, title: str) -> Any | None:
+        """Преобразует в UIA только HWND с точным видимым заголовком."""
+        try:
+            hwnd = win32gui.FindWindow(None, title)
+            if hwnd and win32gui.IsWindowVisible(hwnd):
+                return self._auto.ControlFromHandle(hwnd)
+        except Exception as exc:
+            logger.debug("Не удалось получить окно по HWND: %s", exc)
+        return None
+
     def find_window(self, title_pattern: str, fuzzy: bool = True) -> Any | None:
         """Поиск верхнеуровневого окна по названию или подстроке.
 
@@ -261,6 +298,11 @@ class UIAutomationManager:
             pattern = title_pattern.strip()
             if not pattern:
                 return self._get_active_or_root_window()
+
+            native = self._find_native_window(pattern)
+            if native is not None:
+                safe.check()
+                return native
 
             top_windows = self._get_top_windows()
             best_window: Any | None = None
@@ -349,7 +391,7 @@ class UIAutomationManager:
 
         return best_candidate
 
-    def _execute_click_or_invoke(self, ctrl: Any) -> bool:
+    def _execute_click_or_invoke(self, ctrl: Any, hwnd: int | None) -> bool:
         """Вызывает клик по элементу через InvokePattern, TogglePattern или прямой Click."""
         inv_id = getattr(self._auto.PatternId, "InvokePattern", 10000)
         invoke_pattern = self._get_pattern(ctrl, inv_id)
@@ -369,14 +411,8 @@ class UIAutomationManager:
             except Exception as exc:
                 logger.debug("TogglePattern завершился ошибкой: %s, пробуем Click", exc)
 
-        if hasattr(ctrl, "Click"):
-            self.monitor.check_abort()
-            try:
-                with self.monitor.suppress_mouse_shake():
-                    ctrl.Click()
-                return True
-            except Exception as exc:
-                logger.debug("Click() завершился ошибкой: %s", exc)
+        if hwnd and self._click_control_point(ctrl, hwnd):
+            return True
 
         if hasattr(ctrl, "GetLegacyIAccessiblePattern"):
             try:
@@ -388,6 +424,32 @@ class UIAutomationManager:
                 logger.debug("DoDefaultAction завершился ошибкой: %s", exc)
 
         return False
+
+    def _click_control_point(self, ctrl: Any, hwnd: int) -> bool:
+        """Проверяет доступность точки до движения курсора и непосредственно перед кликом."""
+        try:
+            if ctrl.IsOffscreen or not ctrl.IsEnabled:
+                return False
+            rect = ctrl.BoundingRectangle
+            if rect.left >= rect.right or rect.top >= rect.bottom:
+                return False
+            point = (int((rect.left + rect.right) / 2), int((rect.top + rect.bottom) / 2))
+            self.monitor.check_abort()
+            if not visual_target_matches_window(point, hwnd):
+                return False
+            with self.monitor.suppress_mouse_shake():
+                win32api.SetCursorPos(point)
+                self.monitor.check_abort()
+                if (
+                    win32api.GetCursorPos() != point
+                    or not visual_target_matches_window(point, hwnd)
+                ):
+                    return False
+                win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0)
+                win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0)
+        except (AttributeError, TypeError, win32api.error):
+            return False
+        return True
 
     def click_element(
         self,
@@ -425,7 +487,7 @@ class UIAutomationManager:
             if unbound_effect("click_ui_element", {"element_name": getattr(ctrl, "Name", "")}, ""):
                 raise ConsentRequiredError("Укажите показанное имя элемента для подтверждения.")
             safe.check()
-            return self._execute_click_or_invoke(ctrl)
+            return self._execute_click_or_invoke(ctrl, getattr(window, "NativeWindowHandle", None))
 
     def click_with_consent(
         self,
@@ -501,7 +563,7 @@ class UIAutomationManager:
         if ctrl is None:
             return False
         self.monitor.check_abort()
-        return self._execute_click_or_invoke(ctrl)
+        return self._execute_click_or_invoke(ctrl, hwnd)
 
     def read_element_value(self, element_name: str, window_title: str | None = None) -> str | None:
         """Читает ValuePattern точного элемента, если окно предоставляет значение."""
@@ -513,13 +575,29 @@ class UIAutomationManager:
         )
         if window is None:
             return None
-        ctrl = self._find_target_element(window, element_name, control_type="edit", exact=True)
+        ctrl = self._find_text_target(window, element_name)
         if ctrl is None:
             return None
         val_id = getattr(self._auto.PatternId, "ValuePattern", 10002)
         pattern = self._get_pattern(ctrl, val_id)
         value = getattr(pattern, "Value", None)
         return value if isinstance(value, str) else None
+
+    def _find_text_target(self, window: Any, element_name: str) -> Any:
+        """Находит поле или документ с доступным для записи ValuePattern."""
+        ctrl = self._find_target_element(window, element_name, control_type="edit", exact=True)
+        if ctrl is not None:
+            return ctrl
+        document = self._find_target_element(
+            window, element_name, control_type="document", exact=True
+        )
+        if document is None:
+            return None
+        value_id = getattr(self._auto.PatternId, "ValuePattern", 10002)
+        pattern = self._get_pattern(document, value_id)
+        if pattern is None or getattr(pattern, "IsReadOnly", True):
+            return None
+        return document
 
     def type_into_element(
         self,
@@ -551,7 +629,7 @@ class UIAutomationManager:
                 logger.warning("Окно не найдено для ввода текста в '%s'", element_name)
                 return False
 
-            ctrl = self._find_target_element(window, element_name, control_type="edit", exact=True)
+            ctrl = self._find_text_target(window, element_name)
             if ctrl is None:
                 logger.warning("Поле ввода '%s' не найдено", element_name)
                 return False
@@ -568,10 +646,10 @@ class UIAutomationManager:
             if val_pattern is not None and not getattr(val_pattern, "IsReadOnly", False):
                 try:
                     if clear_first:
-                        val_pattern.SetValue(text)
+                        val_pattern.SetValue(text, waitTime=0)
                     else:
                         current_val = str(getattr(val_pattern, "Value", "") or "")
-                        val_pattern.SetValue(current_val + text)
+                        val_pattern.SetValue(current_val + text, waitTime=0)
                     return True
                 except Exception as exc:
                     logger.debug("SetValue вызвал исключение: %s, fallback на SendKeys", exc)

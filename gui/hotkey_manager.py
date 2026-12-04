@@ -49,6 +49,9 @@ class HotkeyManager(QObject):
         self,
         callback: Callable[[], None] | None = None,
         parent: QObject | None = None,
+        *,
+        modifiers: int = MOD_ALT,
+        pynput_shortcut: str = "<alt>+<space>",
     ) -> None:
         """
         Инициализация диспетчера горячих клавиш.
@@ -59,6 +62,8 @@ class HotkeyManager(QObject):
         """
         super().__init__(parent)
         self._callback: Callable[[], None] | None = callback
+        self._modifiers = modifiers
+        self._pynput_shortcut = pynput_shortcut
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._win32_thread: threading.Thread | None = None
@@ -101,7 +106,9 @@ class HotkeyManager(QObject):
                 if self._start_win32():
                     self._active_backend = "win32"
                     self._is_registered = True
-                    logger.info("Глобальный хоткей Alt+Space зарегистрирован через Win32 API.")
+                    logger.info(
+                        "Глобальная клавиша %s зарегистрирована через Win32.", self._pynput_shortcut
+                    )
                     return True
                 logger.warning(
                     "Не удалось зарегистрировать хоткей через Win32. Переключаемся на pynput."
@@ -111,7 +118,9 @@ class HotkeyManager(QObject):
             if self._start_pynput():
                 self._active_backend = "pynput"
                 self._is_registered = True
-                logger.info("Глобальный хоткей Alt+Space зарегистрирован через pynput.")
+                logger.info(
+                    "Глобальная клавиша %s зарегистрирована через pynput.", self._pynput_shortcut
+                )
                 return True
 
             self._active_backend = "none"
@@ -144,7 +153,7 @@ class HotkeyManager(QObject):
 
     def _on_hotkey_triggered(self) -> None:
         """Внутренний обработчик срабатывания горячей клавиши."""
-        logger.debug("Хоткей Alt+Space нажат.")
+        logger.debug("Нажата глобальная клавиша %s.", self._pynput_shortcut)
         self.hotkey_pressed.emit()
         if self._callback is not None:
             try:
@@ -162,12 +171,12 @@ class HotkeyManager(QObject):
             thread_id = threading.get_native_id()
             self._win32_thread_id = thread_id
 
-            # Регистрируем Alt+Space (MOD_ALT | MOD_NOREPEAT, VK_SPACE)
+            # Флаг NOREPEAT отключает повтор при удержании клавиш.
             success = bool(
                 user32.RegisterHotKey(
                     None,
                     HOTKEY_ID,
-                    MOD_ALT | MOD_NOREPEAT,
+                    self._modifiers | MOD_NOREPEAT,
                     VK_SPACE,
                 )
             )
@@ -226,7 +235,7 @@ class HotkeyManager(QObject):
             from pynput import keyboard  # type: ignore[import-untyped]
 
             self._pynput_hotkeys = keyboard.GlobalHotKeys(
-                {"<alt>+<space>": self._on_hotkey_triggered}
+                {self._pynput_shortcut: self._on_hotkey_triggered}
             )
             self._pynput_hotkeys.start()
             return True

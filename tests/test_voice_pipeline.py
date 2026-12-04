@@ -6,6 +6,7 @@
 
 import json
 import queue
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -64,6 +65,67 @@ class MockAudioCapture:
 
     def unmute(self) -> None:
         self.muted = False
+
+
+def test_push_to_talk_admits_one_phrase() -> None:
+    capture = MockAudioCapture()
+    vad = MockVADDetector()
+    recognizer = MockTranscriber(return_text="Тест")
+    completed = threading.Event()
+    pipeline = VoicePipeline(
+        audio_capture=capture,
+        vad_detector=vad,
+        transcriber=recognizer,
+        synthesizer=MockSynthesizer(),
+        push_to_talk=True,
+        on_transcription=lambda _: completed.set(),
+    )
+    speech = np.ones(512, dtype=np.float32)
+    silence = np.zeros(512, dtype=np.float32)
+    pipeline.start()
+    try:
+        capture.chunks_queue.put(speech)
+        assert not completed.wait(0.10)
+        assert pipeline.arm_voice_capture()
+        time.sleep(0.075)
+        vad.speech_flags = [True, False, True, False]
+        for chunk in (speech, silence, speech, silence):
+            capture.chunks_queue.put(chunk)
+        assert completed.wait(1)
+        time.sleep(0.08)
+        assert len(recognizer.transcribed_audios) == 1
+        pipeline.set_muted(True)
+        assert not pipeline.arm_voice_capture()
+    finally:
+        pipeline.stop()
+
+
+def test_cancelled_recognition_cannot_deliver_a_late_transcript() -> None:
+    transcriber = MagicMock()
+    entered = threading.Event()
+    finish = threading.Event()
+    receiver = MagicMock()
+
+    def recognize(_audio: np.ndarray) -> str:
+        entered.set()
+        assert finish.wait(2)
+        return "Запоздалая команда"
+
+    transcriber.transcribe.side_effect = recognize
+    pipeline = VoicePipeline(transcriber=transcriber, on_tagged_transcription=receiver)
+    worker = threading.Thread(
+        target=pipeline._process_audio_buffer,
+        args=([np.ones(512, dtype=np.float32)],),
+    )
+    worker.start()
+    try:
+        assert entered.wait(1)
+        pipeline.cancel_voice_capture()
+    finally:
+        finish.set()
+        worker.join(timeout=3)
+    assert not worker.is_alive()
+    receiver.assert_not_called()
 
 
 class MockVADDetector:

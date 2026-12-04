@@ -1021,7 +1021,7 @@ def test_e2e_electron_launch_vision_som_filter_and_retry(
     mock_sc.capture_frame.return_value = ScreenFrame(
         width=1920,
         height=1080,
-        rgb=b"\x20" * (1920 * 1080 * 3),
+        rgb=b"\x00\x40\x80\x80\x40\x00" * (1920 * 1080 // 2),
         dhash="4444444444444444",
         monitor_index=1,
     )

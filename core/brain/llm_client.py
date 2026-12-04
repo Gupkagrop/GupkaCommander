@@ -804,6 +804,33 @@ class LocalLLMClient:
 
         return self.fallback_engine.respond(prompt)
 
+    def transcribe_visible_text(
+        self, image_b64: str, *, cancelled: Callable[[], bool], deadline: float
+    ) -> str:
+        """Переписывает текст кадра отдельным запросом без истории и инструментов."""
+        content = [
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image_b64}"}},
+            {"type": "text", "text": "Перепиши видимый текст строка за строкой. Без пояснений."},
+        ]
+        payload: dict[str, Any] = {
+            "model": self.model_name,
+            "messages": self._build_messages(
+                "Переписывай только различимый текст изображения. Не угадывай.", content
+            ),
+            "temperature": 0.0,
+            "max_tokens": 128,
+        }
+        self._apply_thinking_option(payload, False)
+        try:
+            data = self._completion_json(
+                f"{self.api_base}/chat/completions", payload, cancelled, deadline
+            )
+            choices = data.get("choices", []) if data else []
+            raw = choices[0]["message"]["content"] if choices else None
+            return strip_thinking_tags(raw).strip() if isinstance(raw, str) else ""
+        except (requests.RequestException, KeyError, TypeError, ValueError):
+            return ""
+
     def _parse_sse_line(self, raw_line: str | bytes) -> tuple[str | None, bool]:
         """Парсинг отдельной строки Server-Sent Events (SSE).
 
@@ -947,6 +974,7 @@ class LocalLLMClient:
         enable_thinking: bool | None = None,
         cancelled: Callable[[], bool] | None = None,
         deadline: float | None = None,
+        excluded_tools: frozenset[str] = frozenset(),
     ) -> list[dict[str, Any]]:
         """Генерация плана системных действий (Tool Calling) по промпту и кадру экрана.
 
@@ -982,7 +1010,9 @@ class LocalLLMClient:
         payload: dict[str, Any] = {
             "model": self.model_name,
             "messages": self._build_messages(sys_prompt, user_content, history=history),
-            "tools": self.tools,
+            "tools": [
+                tool for tool in self.tools if tool["function"]["name"] not in excluded_tools
+            ],
             "tool_choice": "auto",
             "temperature": 0.1,
             "max_tokens": 1024,

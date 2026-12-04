@@ -40,6 +40,7 @@ class _EngineConfig:
     speaker_ref_text: str | None
     vad_threshold: float
     silence_duration_ms: int
+    push_to_talk: bool = False
 
 
 class PipelineState(StrEnum):
@@ -141,6 +142,8 @@ class VoicePipeline:
         speaker_ref_text: str | None = None,
         settings_path: Path | None = None,
         vad_threshold: float = 0.5,
+        push_to_talk: bool = False,
+        on_tagged_transcription: Callable[[str, int], None] | None = None,
     ) -> None:
         """Инициализация голосового конвейера с внедрением зависимостей."""
         self._audio_capture = audio_capture
@@ -171,6 +174,7 @@ class VoicePipeline:
         self.on_state_changed = on_state_changed
         self.on_speech_start = on_speech_start
         self.on_transcription = on_transcription
+        self.on_tagged_transcription = on_tagged_transcription
         self.on_speech_end = on_speech_end
         self.on_audio_level = on_audio_level
 
@@ -179,6 +183,9 @@ class VoicePipeline:
         self._stop_event = threading.Event()
         self._loop_thread: threading.Thread | None = None
         self._is_muted: bool = False
+        self.push_to_talk = push_to_talk
+        self._ptt_until = 0.0
+        self._ptt_generation = 0
 
         self._silence_chunks_threshold = self._silence_chunk_count()
 
@@ -229,6 +236,7 @@ class VoicePipeline:
         kwargs.setdefault("settings_path", settings_path)
         kwargs.setdefault("vad_threshold", cfg.vad_threshold)
         kwargs.setdefault("silence_duration_ms", cfg.silence_duration_ms)
+        kwargs.setdefault("push_to_talk", cfg.push_to_talk)
         return cls(**kwargs)
 
     @staticmethod
@@ -295,6 +303,7 @@ class VoicePipeline:
             speaker_ref_text=speaker_ref_text,
             vad_threshold=threshold,
             silence_duration_ms=silence_duration_ms,
+            push_to_talk=isinstance(audio_cfg, dict) and audio_cfg.get("push_to_talk") is True,
         )
 
     @staticmethod
@@ -401,6 +410,9 @@ class VoicePipeline:
 
             self.vad_threshold = cfg.vad_threshold
             self.silence_duration_ms = cfg.silence_duration_ms
+            if self.push_to_talk != cfg.push_to_talk:
+                self.cancel_voice_capture()
+                self.push_to_talk = cfg.push_to_talk
             self._silence_chunks_threshold = self._silence_chunk_count()
             self._apply_vad_settings()
 
@@ -493,6 +505,7 @@ class VoicePipeline:
     def stop(self) -> None:
         """Остановка конвейера и освобождение ресурсов."""
         self._stop_event.set()
+        self.cancel_voice_capture()
 
         self.stop_speaking()
 
@@ -561,6 +574,7 @@ class VoicePipeline:
                         capture.unmute()
 
             if muted:
+                self.cancel_voice_capture()
                 self.stop_speaking()
                 if self._state == PipelineState.LISTENING:
                     self._set_state(PipelineState.IDLE)
@@ -572,6 +586,31 @@ class VoicePipeline:
         """Проверяет, отключен ли микрофон."""
         with self._state_lock:
             return self._is_muted
+
+    def arm_voice_capture(self) -> bool:
+        """Разрешает одну фразу после явного нажатия горячей клавиши."""
+        with self._state_lock:
+            if not self.push_to_talk or self._is_muted or not self.is_running():
+                return False
+            self.audio_capture.clear()
+            self._ptt_generation += 1
+            self._ptt_until = time.monotonic() + 15
+            return True
+
+    def cancel_voice_capture(self) -> None:
+        """Отбрасывает текущую активацию и запоздалый результат распознавания."""
+        with self._state_lock:
+            self._ptt_generation += 1
+            self._ptt_until = 0.0
+
+    def accepts_transcription(self, generation: int) -> bool:
+        """Перепроверяет актуальность результата на стороне получателя."""
+        with self._state_lock:
+            return (
+                generation == self._ptt_generation
+                and not self._is_muted
+                and not self._stop_event.is_set()
+            )
 
     def speak(
         self,
@@ -658,17 +697,26 @@ class VoicePipeline:
         is_ended = silence_counter >= self._silence_chunks_threshold
         return is_ended, silence_counter
 
-    def _process_audio_buffer(self, buffer: list[np.ndarray]) -> None:
+    def _process_audio_buffer(
+        self, buffer: list[np.ndarray], generation: int | None = None
+    ) -> None:
         """Конкатенация аудиобуфера, отправка в STT и вызов хука транскрипции."""
         if not buffer:
             self._set_state(PipelineState.IDLE)
             return
 
         self._set_state(PipelineState.PROCESSING)
+        if generation is None:
+            with self._state_lock:
+                generation = self._ptt_generation
         try:
             audio_array = np.concatenate(buffer, axis=0).astype(np.float32)
             transcription = self.transcriber.transcribe(audio_array)
-            if self.on_transcription is not None:
+            if not self.accepts_transcription(generation):
+                return
+            if self.on_tagged_transcription is not None:
+                self._safe_invoke(self.on_tagged_transcription, transcription, generation)
+            elif self.on_transcription is not None:
                 self._safe_invoke(self.on_transcription, transcription)
         except Exception as exc:
             logger.exception("Ошибка при распознавании речи: %s", exc)
@@ -684,6 +732,8 @@ class VoicePipeline:
         speech_chunks: list[np.ndarray] = []
         is_speech_active = False
         silence_counter = 0
+        with self._state_lock:
+            recorded_generation = self._ptt_generation
 
         while not self._stop_event.is_set():
             # Если находились в состоянии SPEAKING, но синтез завершился
@@ -691,16 +741,16 @@ class VoicePipeline:
                 self._set_state(PipelineState.IDLE)
 
             chunk = self.audio_capture.read_chunk(timeout=0.05)
-            if chunk is None:
-                if self.on_audio_level is not None and self._is_muted:
-                    self._safe_invoke(self.on_audio_level, 0.0)
-                continue
-
             with self._state_lock:
                 muted = self._is_muted
+                ptt = self.push_to_talk
+                generation = self._ptt_generation
+                armed = not ptt or time.monotonic() < self._ptt_until
 
-            if muted or self._is_echo_suppressed():
-                if self.on_audio_level is not None:
+            generation_changed = recorded_generation != generation
+            recorded_generation = generation
+            if muted or not armed or generation_changed or self._is_echo_suppressed():
+                if self.on_audio_level is not None and (muted or armed or is_speech_active):
                     self._safe_invoke(self.on_audio_level, 0.0)
                 if is_speech_active:
                     is_speech_active = False
@@ -712,6 +762,8 @@ class VoicePipeline:
                         pass
                     if self.state == PipelineState.LISTENING:
                         self._set_state(PipelineState.IDLE)
+                continue
+            if chunk is None:
                 continue
 
             if self.on_audio_level is not None:
@@ -753,4 +805,9 @@ class VoicePipeline:
                     except Exception as exc:
                         logger.warning("Ошибка reset_states() у VAD: %s", exc)
 
-                    self._process_audio_buffer(current_buffer)
+                    if ptt:
+                        with self._state_lock:
+                            if generation != self._ptt_generation:
+                                continue
+                            self._ptt_until = 0.0
+                    self._process_audio_buffer(current_buffer, generation)

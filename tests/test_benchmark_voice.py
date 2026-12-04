@@ -1,7 +1,28 @@
 """Проверки правил приёмки голоса и ограничения целей."""
 
+from unittest.mock import MagicMock, patch
+
 from core.routing.intent_router import ExecutionTier, Intent, IntentRouter, RouteResult
-from scripts.benchmark_voice import WINDOW_TITLE, VoiceCase, accepted, allowed_route, corpus
+from scripts.benchmark_voice import (
+    WINDOW_TITLE,
+    VoiceCase,
+    _listen,
+    accepted,
+    allowed_route,
+    corpus,
+)
+
+
+def test_listen_arms_push_to_talk_after_start() -> None:
+    pipeline = MagicMock(push_to_talk=True)
+    pipeline.arm_voice_capture.return_value = False
+    with (
+        patch("scripts.benchmark_voice.QEventLoop") as loop,
+        patch("scripts.benchmark_voice.QTimer"),
+    ):
+        assert _listen(pipeline) == ("", None)
+    assert [call[0] for call in pipeline.method_calls] == ["start", "arm_voice_capture", "stop"]
+    loop.return_value.exec.assert_not_called()
 
 
 def test_acceptance_rejects_missing_samples_and_wrong_target() -> None:

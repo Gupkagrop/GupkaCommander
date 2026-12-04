@@ -104,6 +104,8 @@ def _listen(pipeline: VoicePipeline, timeout_ms: int = 20000) -> tuple[str, floa
     deadline.timeout.connect(loop.quit)
     pipeline.start()
     try:
+        if pipeline.push_to_talk and not pipeline.arm_voice_capture():
+            return "", None
         poll.start(25)
         deadline.start(timeout_ms)
         loop.exec()
@@ -236,6 +238,7 @@ def run_voice_benchmark(
         json.dumps(
             {
                 "source": "microphone",
+                "activation": "prompt_confirmation" if pipeline.push_to_talk else "vad",
                 "passed": passed,
                 "successful": sum(row["passed"] is True for row in samples),
                 "total": len(cases),

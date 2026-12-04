@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+import requests
 
 from core.brain.llama_manager import LlamaServerManager
 from core.brain.llm_client import LocalLLMClient
@@ -56,20 +57,38 @@ def test_warmup_is_shared_and_task_prevents_unload(tmp_path: Path) -> None:
         lifecycle.close()
 
 
-def test_failed_backend_falls_back_and_is_retried_first_next_time(tmp_path: Path) -> None:
+@pytest.mark.parametrize("fails_during_warmup", [False, True])
+def test_failed_backend_falls_back_and_is_retried_first_next_time(
+    tmp_path: Path, fails_during_warmup: bool
+) -> None:
     manager = _mock_manager(tmp_path)
-    manager.start_model.side_effect = [False, True, True]
-    lifecycle = ModelLifecycle(manager, warmup=lambda: None)
+    manager.start_model.side_effect = [fails_during_warmup, True, True]
+    warmup = MagicMock(
+        side_effect=[requests.Timeout(), None, None] if fails_during_warmup else None
+    )
+    lifecycle = ModelLifecycle(manager, warmup=warmup)
     try:
         assert lifecycle.wait_ready()
         assert lifecycle.status.backend == "vulkan"
-        assert "cuda" in lifecycle.status.detail
+        expected_reason = (
+            "Прогрев превысил таймаут." if fails_during_warmup else "Сервер не стал готов."
+        )
+        assert lifecycle.status.detail == f"cuda (cuda): {expected_reason}"
         assert lifecycle.release_idle()
         assert lifecycle.wait_ready()
         attempts = [call.args[0].parent.name for call in manager.start_model.call_args_list]
         assert attempts == ["cuda", "vulkan", "vulkan"]
     finally:
         lifecycle.close()
+
+    restarted_manager = _mock_manager(tmp_path)
+    restarted = ModelLifecycle(restarted_manager, warmup=lambda: None)
+    try:
+        assert restarted.wait_ready()
+        assert restarted.status.backend == "vulkan"
+        restarted_manager.start_model.assert_called_once()
+    finally:
+        restarted.close()
 
 
 @pytest.mark.parametrize("stream", [False, True])

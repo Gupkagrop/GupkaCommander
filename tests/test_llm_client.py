@@ -224,6 +224,16 @@ class TestPlanActions:
             assert user_msg[0]["type"] == "image_url"
             assert user_msg[1] == {"type": "text", "text": "кликни по синей кнопке"}
 
+    def test_planner_excludes_tool_for_one_request(self, client: LocalLLMClient) -> None:
+        response = MagicMock(status_code=200)
+        response.json.return_value = {"choices": []}
+        with patch.object(client.session, "post", return_value=response) as post:
+            client.plan_actions("открой блокнот", excluded_tools=frozenset({"open_application"}))
+            names = {tool["function"]["name"] for tool in post.call_args.kwargs["json"]["tools"]}
+        assert "open_application" not in names
+        assert "open_url" in names
+        assert any(tool["function"]["name"] == "open_application" for tool in client.tools)
+
     @pytest.mark.parametrize(
         ("prompt", "expected_tool", "param_key", "param_val"),
         [

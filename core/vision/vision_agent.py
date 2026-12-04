@@ -16,12 +16,25 @@ from collections.abc import Callable
 from typing import Any
 
 import pyautogui  # type: ignore[import-untyped]
+import win32gui  # type: ignore[import-untyped]
 
 from core.failsafe import FailSafeMonitor, get_failsafe_monitor, safe_execution
 from core.vision.monitor_manager import MonitorInfo, MonitorManager
 from core.vision.screen_capture import ScreenCapture, ScreenFrame
 
 logger = logging.getLogger(__name__)
+
+
+def visual_target_matches_window(point: tuple[int, int], hwnd: int) -> bool:
+    """Проверяет фокус и принадлежность точки клика целевому окну."""
+    try:
+        if win32gui.GetForegroundWindow() != hwnd:
+            return False
+        target = win32gui.WindowFromPoint(point)
+        # GA_ROOT поднимается от дочернего элемента к окну верхнего уровня.
+        return bool(target and win32gui.GetAncestor(target, 2) == hwnd)
+    except win32gui.error:
+        return False
 
 
 def set_clipboard_text(text: str) -> bool:
@@ -303,7 +316,8 @@ class VisionAgent:
             ease = ratio * ratio * (3.0 - 2.0 * ratio)
             curr_x = int(round(start_x + (target_x - start_x) * ease))
             curr_y = int(round(start_y + (target_y - start_y) * ease))
-            self._pyautogui.moveTo(curr_x, curr_y)
+            # Пауза между точками уже задана длительностью движения.
+            self._pyautogui.moveTo(curr_x, curr_y, _pause=False)
             if step_delay > 0:
                 time.sleep(step_delay)
 
@@ -364,6 +378,8 @@ class VisionAgent:
         max_attempts: int | None = None,
         normalized: bool = True,
         monitor_index: int | None = None,
+        *,
+        expected_window: int | None = None,
     ) -> bool:
         """Клик по нормализованным или экранным координатам с контролем изменения монитора."""
         target_x, target_y, target_mon = self._resolve_click_target(
@@ -373,6 +389,11 @@ class VisionAgent:
         if not verify_change:
             with safe_execution(self._monitor):
                 self.move_to(target_x, target_y)
+                self._monitor.check_abort()
+                if expected_window is not None and not visual_target_matches_window(
+                    (target_x, target_y), expected_window
+                ):
+                    return False
                 self._pyautogui.click(target_x, target_y, button=button, clicks=clicks)
                 return True
 

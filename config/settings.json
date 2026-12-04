@@ -9,7 +9,7 @@
     "language": "ru",
     "hotkeys": {
       "toggle_spotlight": "alt+space",
-      "push_to_talk": "caps_lock",
+      "push_to_talk": "ctrl+shift+space",
       "emergency_kill_switch": "escape"
     },
     "mouse_failsafe": {
@@ -18,6 +18,7 @@
     }
   },
   "audio": {
+    "push_to_talk": false,
     "sample_rate": 16000,
     "vad_threshold": 0.5,
     "silence_duration_ms": 600,

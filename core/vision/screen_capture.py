@@ -144,16 +144,11 @@ def compute_dhash(
         return "0" * hex_len
 
     arr = np.frombuffer(rgb_bytes, dtype=np.uint8).reshape((height, width, 3))
-    # Перевод в оттенки серого по стандартной формуле яркости (ITU-R 601-2)
-    gray = (
-        arr[:, :, 0].astype(np.uint32) * 299
-        + arr[:, :, 1].astype(np.uint32) * 587
-        + arr[:, :, 2].astype(np.uint32) * 114
-    ) // 1000
-
     row_idx = np.linspace(0, height - 1, hash_size, dtype=int)
     col_idx = np.linspace(0, width - 1, hash_size + 1, dtype=int)
-    sampled = gray[np.ix_(row_idx, col_idx)]
+    # Яркость нужна только в точках сетки, независимо от разрешения кадра.
+    rgb = arr[np.ix_(row_idx, col_idx)].astype(np.uint32)
+    sampled = (rgb[:, :, 0] * 299 + rgb[:, :, 1] * 587 + rgb[:, :, 2] * 114) // 1000
 
     # Сравнение смежных пикселей по горизонтали
     diff = sampled[:, 1:] > sampled[:, :-1]
@@ -312,8 +307,10 @@ class ScreenCapture:
         self,
         monitor_index: int | None = 1,
         include_base64: bool = False,
+        *,
+        region: MonitorInfo | None = None,
     ) -> ScreenFrame:
-        """Захват кадра указанного (или активного при None) монитора с расчетом dhash."""
+        """Захватывает монитор или его область с расчётом dhash."""
         width = 1920
         height = 1080
         left = 0
@@ -325,6 +322,8 @@ class ScreenCapture:
         try:
             with self._mss_factory() as sct:
                 resolved_idx, mon = self._select_mss_monitor(list(sct.monitors), resolved_idx)
+                if region is not None:
+                    mon = self._capture_bounds(mon, region)
                 left = int(mon.get("left", 0))
                 top = int(mon.get("top", 0))
                 width = int(mon["width"])
@@ -336,6 +335,9 @@ class ScreenCapture:
                 width = int(raw_size[0] if isinstance(raw_size, tuple) else raw_size.width)
                 height = int(raw_size[1] if isinstance(raw_size, tuple) else raw_size.height)
         except Exception as err:
+            if region is not None:
+                # Резервный чёрный кадр не подтверждает наличие целевого окна.
+                raise
             logger.warning(
                 "Ошибка захвата экрана через MSS: %s. Формирование резервного кадра %dx%d.",
                 err,
@@ -358,6 +360,20 @@ class ScreenCapture:
         if include_base64:
             _ = frame.b64
         return frame
+
+    @staticmethod
+    def _capture_bounds(mon: dict[str, Any], region: MonitorInfo) -> dict[str, int]:
+        left, top = int(mon.get("left", 0)), int(mon.get("top", 0))
+        if (
+            region.width <= 0
+            or region.height <= 0
+            or region.left < left
+            or region.top < top
+            or region.right > left + int(mon["width"])
+            or region.bottom > top + int(mon["height"])
+        ):
+            raise ValueError("Область не помещается на целевом мониторе.")
+        return dict(zip(("left", "top", "width", "height"), region.rect, strict=True))
 
     def capture_active_monitor(self, include_base64: bool = False) -> ScreenFrame:
         """Захват кадра активного монитора (по foreground-окну или курсору)."""

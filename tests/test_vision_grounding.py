@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from core.failsafe import FailSafeMonitor
+from core.vision.monitor_manager import MonitorInfo
 from core.vision.screen_capture import (
     ScreenCapture,
     ScreenFrame,
@@ -214,6 +215,24 @@ def test_screen_capture_fallback_on_error() -> None:
     assert frame.rgb == b"\x00" * (1920 * 1080 * 3)
 
 
+def test_screen_capture_grabs_only_region_on_negative_origin_monitor() -> None:
+    mock_sct = MockMSSContext()
+    mock_sct.monitors[1]["left"] = -1920
+    capture = ScreenCapture(mss_factory=lambda: mock_sct, auto_dpi=False)
+    region = MonitorInfo(index=1, left=-800, top=40, width=320, height=240)
+
+    with patch.object(mock_sct, "grab", return_value=MockSctImage(320, 240)) as grab:
+        frame = capture.capture_frame(region=region)
+        grab.assert_called_once_with({"left": -800, "top": 40, "width": 320, "height": 240})
+    assert frame.rect == region.rect
+    assert frame.dhash == "0000000000000000"
+
+    with patch.object(mock_sct, "grab") as grab:
+        with pytest.raises(ValueError, match="целевом мониторе"):
+            capture.capture_frame(region=MonitorInfo(1, -100, 40, 320, 240))
+        grab.assert_not_called()
+
+
 # --- Тесты VisionAgent ---
 
 
@@ -235,6 +254,7 @@ def test_vision_agent_move_to_smooth() -> None:
     assert mock_pyautogui.moveTo.call_count == 4
     # Финальный вызов перемещает в целевую точку
     assert mock_pyautogui.moveTo.call_args[0] == (500, 500)
+    assert all(call.kwargs == {"_pause": False} for call in mock_pyautogui.moveTo.call_args_list)
 
 
 def test_vision_agent_move_to_direct() -> None:
@@ -261,6 +281,37 @@ def test_vision_agent_click_at_without_verify() -> None:
     result = agent.click_at(500, 500, verify_change=False)
     assert result is True
     mock_pyautogui.click.assert_called_once_with(500, 500, button="left", clicks=1)
+
+
+def test_vision_agent_cancels_click_if_cursor_move_triggers_stop() -> None:
+    monitor = FailSafeMonitor()
+    mouse = MagicMock()
+    agent = VisionAgent(monitor=monitor, pyautogui_module=mouse)
+    with patch.object(agent, "move_to", side_effect=lambda *_: monitor.trigger_abort("Esc")):
+        with pytest.raises(InterruptedError):
+            agent.click_at(500, 500, normalized=False, verify_change=False)
+    mouse.click.assert_not_called()
+
+
+def test_vision_click_rechecks_window_after_cursor_movement() -> None:
+    mouse = MagicMock()
+    agent = VisionAgent(monitor=FailSafeMonitor(), pyautogui_module=mouse)
+    with (
+        patch.object(agent, "move_to") as move,
+        patch("core.vision.vision_agent.visual_target_matches_window") as matches,
+    ):
+
+        def verify(point: tuple[int, int], hwnd: int) -> bool:
+            move.assert_called_once_with(500, 300)
+            assert point == (500, 300)
+            assert hwnd == 42
+            return False
+
+        matches.side_effect = verify
+        assert not agent.click_at(
+            500, 300, normalized=False, verify_change=False, expected_window=42
+        )
+    mouse.click.assert_not_called()
 
 
 def test_vision_agent_click_at_with_verify_success() -> None:

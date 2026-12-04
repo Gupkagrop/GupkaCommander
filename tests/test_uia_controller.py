@@ -14,11 +14,34 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
 from core.failsafe import FailSafeMonitor
-from core.uia.uia_controller import CONTROL_TYPE_MAP, UIAutomationManager
+from core.uia.uia_controller import CONTROL_TYPE_MAP, UIAutomationManager, verify_text_entry
+
+
+def test_text_confirmation_accepts_a_late_observed_value() -> None:
+    observed = iter(["начало ", "начало Ёжик — образец"])
+    assert verify_text_entry(lambda: next(observed), "начало ", "Ёжик — образец", FailSafeMonitor())
+
+
+def test_text_confirmation_rejects_an_unexpected_change() -> None:
+    observed = iter(["другое значение", "Ёжик — образец"])
+    assert not verify_text_entry(lambda: next(observed), "", "Ёжик — образец", FailSafeMonitor())
+    assert next(observed) == "Ёжик — образец"
+
+
+def test_text_confirmation_discards_a_value_read_during_cancel() -> None:
+    monitor = FailSafeMonitor()
+
+    def read() -> str:
+        monitor.trigger_abort("Esc")
+        return "Ёжик — образец"
+
+    with pytest.raises(InterruptedError):
+        verify_text_entry(read, "", "Ёжик — образец", monitor)
 
 
 class MockRect:
@@ -67,8 +90,9 @@ class MockValuePattern:
         self.IsReadOnly = is_read_only
         self.set_values: list[str] = []
 
-    def SetValue(self, val: str) -> None:
+    def SetValue(self, val: str, waitTime: float = 0.5) -> None:
         """Эмуляция установки текстового значения."""
+        assert waitTime == 0
         if self.IsReadOnly:
             raise RuntimeError("Element is read-only")
         self.Value = val
@@ -285,6 +309,24 @@ def mock_tree() -> tuple[MockAutoModule, MockControl, MockControl]:
 class TestUIAutomationManagerUnit:
     """Модульные тесты для класса UIAutomationManager."""
 
+    def test_exact_native_title_skips_desktop_uia_tree(
+        self, mock_tree: tuple[Any, Any, Any]
+    ) -> None:
+        mock_auto, window, _ = mock_tree
+        manager = UIAutomationManager(auto_module=mock_auto)
+        with (
+            patch("core.uia.uia_controller.win32gui.FindWindow", return_value=42) as find,
+            patch("core.uia.uia_controller.win32gui.IsWindowVisible", return_value=True),
+            patch.object(
+                mock_auto, "ControlFromHandle", return_value=window, create=True
+            ) as convert,
+            patch.object(manager, "_get_top_windows") as enumerate_windows,
+        ):
+            assert manager.find_window("Блокнот", fuzzy=False) is window
+        find.assert_called_once_with(None, "Блокнот")
+        convert.assert_called_once_with(42)
+        enumerate_windows.assert_not_called()
+
     def test_find_window_exact_and_fuzzy(self, mock_tree: tuple[Any, Any, Any]) -> None:
         """Поиск окна по точному и нечеткому названию."""
         mock_auto, window, _ = mock_tree
@@ -335,9 +377,13 @@ class TestUIAutomationManagerUnit:
         assert res is True
         assert inv_pat.invoked is True
 
-    def test_click_element_fallback_to_click(self, mock_tree: tuple[Any, Any, Any]) -> None:
-        """Клик по элементу через метод Click() при отсутствии InvokePattern."""
-        mock_auto, _, _ = mock_tree
+    @pytest.mark.parametrize("still_visible", [True, False])
+    def test_click_element_fallback_checks_window_again(
+        self, mock_tree: tuple[Any, Any, Any], still_visible: bool
+    ) -> None:
+        """Координатный клик возможен только до перекрытия целевого окна."""
+        mock_auto, window, _ = mock_tree
+        window.NativeWindowHandle = 42
         simple_btn = MockControl(
             name="Применить",
             control_type=CONTROL_TYPE_MAP["button"],
@@ -345,9 +391,18 @@ class TestUIAutomationManagerUnit:
         mock_auto.root_control.children[0].children.append(simple_btn)
 
         manager = UIAutomationManager(auto_module=mock_auto)
-        res = manager.click_element("Применить", window_title="Блокнот")
-        assert res is True
-        assert simple_btn.clicked is True
+        with (
+            patch(
+                "core.uia.uia_controller.visual_target_matches_window",
+                side_effect=[True, still_visible],
+            ) as matches,
+            patch("core.uia.uia_controller.win32api.SetCursorPos"),
+            patch("core.uia.uia_controller.win32api.GetCursorPos", return_value=(200, 225)),
+            patch("core.uia.uia_controller.win32api.mouse_event") as click,
+        ):
+            assert manager.click_element("Применить", window_title="Блокнот") is still_visible
+        assert matches.call_count == 2
+        assert click.call_count == (2 if still_visible else 0)
 
     def test_click_element_fallback_to_legacy(self, mock_tree: tuple[Any, Any, Any]) -> None:
         """Клик по элементу через LegacyIAccessiblePattern."""

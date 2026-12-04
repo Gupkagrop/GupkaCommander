@@ -19,7 +19,7 @@ import win32gui  # type: ignore[import-untyped]
 from core.browser.cdp_bridge import BrowserCDPBridge
 from core.failsafe import FailSafeMonitor, get_failsafe_monitor
 from core.uia.uia_controller import UIAutomationManager
-from core.vision.monitor_manager import MonitorManager
+from core.vision.monitor_manager import MonitorInfo, MonitorManager
 from core.vision.screen_capture import ScreenCapture, hamming_distance
 from core.vision.som_annotator import SoMAnnotator
 
@@ -123,7 +123,7 @@ class StepVerifier:
                 return 1
         return 1
 
-    def _capture_dhash(self, target_monitor: int) -> str:
+    def _capture_dhash(self, target_monitor: int, region: MonitorInfo | None = None) -> str:
         """Безопасно снимает разностный хеш кадра целевого монитора."""
         if self._screen_capture is None:
             return ""
@@ -131,7 +131,12 @@ class StepVerifier:
             frame = self._screen_capture.capture_frame(
                 monitor_index=target_monitor,
                 include_base64=False,
+                region=region,
             )
+            if region is not None and (
+                not frame.rgb or frame.rgb.count(frame.rgb[:3]) == frame.width * frame.height
+            ):
+                return ""
             return str(getattr(frame, "dhash", "") or "")
         except Exception as exc:
             logger.debug("Не удалось снять dhash монитора %d: %s", target_monitor, exc)
@@ -168,7 +173,7 @@ class StepVerifier:
         try:
             if not self._browser_bridge.is_available():
                 return ""
-            summary = self._browser_bridge.get_page_summary(max_elements=40)
+            summary = self._browser_bridge.get_page_summary(max_elements=40, remember=False)
             return (
                 summary.state_hash
                 or hashlib.sha1(f"{summary.url}|{summary.manifest}".encode()).hexdigest()[:16]
@@ -182,10 +187,11 @@ class StepVerifier:
         include_uia: bool = True,
         include_dom: bool = True,
         include_screen: bool = True,
+        screen_region: MonitorInfo | None = None,
     ) -> StateSnapshot:
         """Снимает срез состояния экрана, UIA и DOM для сравнения до/после шага."""
         target_mon = self._resolve_monitor_index(monitor_index)
-        dhash = self._capture_dhash(target_mon) if include_screen else ""
+        dhash = self._capture_dhash(target_mon, screen_region) if include_screen else ""
         win_sig, uia_sig = self._capture_uia_signature() if include_uia else ("", "")
         dom_sig = self._capture_dom_signature() if include_dom else ""
         return StateSnapshot(

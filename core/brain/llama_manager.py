@@ -367,6 +367,7 @@ class LlamaServerManager:
         ctx_size: int,
     ) -> list[str]:
         """Формирует список аргументов командной строки для запуска VLM llama-server.exe."""
+        image_min_tokens = "512" if model.name == DEFAULT_MODEL_FILENAME else "1024"
         cmd = [
             str(binary),
             "--model",
@@ -388,11 +389,18 @@ class LlamaServerManager:
             "-ctv",
             "q8_0",
             "--image-min-tokens",
-            "1024",
+            image_min_tokens,
             "--jinja",
         ]
         if mmproj is not None:
             cmd.extend(["--mmproj", str(mmproj)])
+        if (
+            model.name == DEFAULT_MODEL_FILENAME
+            and n_gpu_layers in {-1, 99}
+            and binary.with_name("ggml-cuda.dll").is_file()
+        ):
+            threads = str(min(4, os.cpu_count() or 1))
+            cmd.extend(["--threads", threads, "--threads-batch", threads])
         return cmd
 
     def build_tts_command(
@@ -425,7 +433,9 @@ class LlamaServerManager:
             cmd.extend(["--mmproj", str(mmproj)])
         return cmd
 
-    def _spawn_background(self, binary: Path, cmd: list[str], output: Any = None) -> Any:
+    def _spawn_background(
+        self, binary: Path, cmd: list[str], output: Any = None, *, env: dict[str, str] | None = None
+    ) -> Any:
         """Запускает дочерний процесс без окна консоли."""
         kwargs: dict[str, Any] = {
             "cwd": str(binary.parent),
@@ -434,6 +444,8 @@ class LlamaServerManager:
         }
         if os.name == "nt":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        if env is not None:
+            kwargs["env"] = env
         return self._popen_factory(cmd, **kwargs)
 
     def model_backends(self) -> list[tuple[str, Path]]:
@@ -638,7 +650,9 @@ class LlamaServerManager:
                 return True
             output = NamedTemporaryFile(mode="w+b", delete=False) if capture_log else None
             try:
-                self._process = self._spawn_background(binary, cmd, output)
+                env = os.environ.copy()
+                env.setdefault("LLAMA_ARG_CACHE_RAM", "512")
+                self._process = self._spawn_background(binary, cmd, output, env=env)
                 self._model_binary = binary
                 self._model_log = output
                 logger.info("Автоматически запущен фоновый llama-server VLM: %s", binary.name)
