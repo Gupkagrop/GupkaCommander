@@ -1007,13 +1007,15 @@ class LocalLLMClient:
                 "на изображении при выборе следующего действия."
             )
 
+        tools = [tool for tool in self.tools if tool["function"]["name"] not in excluded_tools]
+        finish_only = len(tools) == 1 and tools[0]["function"]["name"] == "finish_task"
         payload: dict[str, Any] = {
             "model": self.model_name,
             "messages": self._build_messages(sys_prompt, user_content, history=history),
-            "tools": [
-                tool for tool in self.tools if tool["function"]["name"] not in excluded_tools
-            ],
-            "tool_choice": "auto",
+            "tools": tools,
+            "tool_choice": (
+                {"type": "function", "function": {"name": "finish_task"}} if finish_only else "auto"
+            ),
             "temperature": 0.1,
             "max_tokens": 1024,
         }

@@ -320,7 +320,10 @@ class WindowManager:
         hwnd = self.find_window(title_query)
         if hwnd is None:
             return False
+        return self.focus_window_handle(hwnd)
 
+    def focus_window_handle(self, hwnd: int) -> bool:
+        """Запрашивает фокус для уже найденного окна без поиска по заголовку."""
         try:
             if win32gui.IsIconic(hwnd):
                 win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
@@ -478,6 +481,10 @@ class OSController:
     def focus_window(self, title_query: str) -> bool:
         """Фокусировка на окне по заголовку."""
         return self.window.focus_window(title_query)
+
+    def focus_window_handle(self, hwnd: int) -> bool:
+        """Запрашивает фокус по дескриптору целевого окна."""
+        return self.window.focus_window_handle(hwnd)
 
     def minimize_window(self, title_query: str) -> bool:
         """Сворачивание окна по заголовку."""

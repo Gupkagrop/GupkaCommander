@@ -3,7 +3,7 @@
 import time
 from unittest.mock import MagicMock, patch
 
-from core.agent.goal_verification import driver_status, find_app_window
+from core.agent.goal_verification import GoalEvidence, driver_status, find_app_window
 from core.agent.react_loop import ReActEngine, _Observation, _RunContext
 from core.vision.monitor_manager import MonitorInfo
 from core.vision.screen_capture import ScreenFrame
@@ -167,7 +167,54 @@ def test_named_task_blocks_before_planning_when_other_window_is_active() -> None
         )
     assert outcome.status == "blocked"
     assert "Калькулятор" in outcome.summary
+    tools.os_controller.focus_window_handle.assert_called_once_with(11)
     observe.assert_not_called()
+
+
+def test_named_task_checks_focus_after_activation_request() -> None:
+    tools = MagicMock()
+    verifier = MagicMock()
+    verifier.foreground_id.side_effect = [22, 11]
+    engine = ReActEngine(MagicMock(), tools, step_verifier=verifier)
+    assert engine._activate_named_window(11, _RunContext(time.monotonic() + 5, 2))
+    tools.os_controller.focus_window_handle.assert_called_once_with(11)
+
+
+def test_uia_prompt_contains_relevant_button_beyond_first_forty_items() -> None:
+    items = [
+        {"name": f"Параметр {index}", "control_type_id": 50000} for index in range(10, 55)
+    ]
+    target = {"name": "Семь", "automation_id": "num7Button", "control_type_id": 50000}
+    display = {"name": "Отображать как 0", "control_type": "TextControl"}
+    chosen = ReActEngine._prioritize_uia([*items, target, display], "Нажми 7 и прочитай дисплей")
+    assert chosen[0] == target
+    assert display in chosen
+    assert len(chosen) <= 40
+
+
+def test_ordered_buttons_switch_to_readout_and_prevent_an_extra_click() -> None:
+    client, tools, verifier = MagicMock(), MagicMock(), MagicMock()
+    engine = ReActEngine(client, tools, step_verifier=verifier)
+    body = "Последовательно нажми кнопки 7, плюс, 5 и равно. Прочитай итог"
+    count = engine._ordered_button_count(body)
+    assert count == 4
+    steps = [{"tool": "click_ui_element", "success": True} for _ in range(3)]
+    context = _RunContext(time.monotonic() + 5, 6, steps=steps, expected_clicks=count)
+    region = MonitorInfo(1, 0, 0, 100, 100)
+    obs = _Observation(region, "", "")
+    assert engine._finish({"success": True}, obs, context) is None
+    steps.append({"tool": "click_ui_element", "success": True})
+    assert "click_ui_element" in engine._unavailable_tools("", obs, context)
+    assert "finish_task" not in engine._unavailable_tools("", obs, context)
+    engine._execute_batch(5, [{"tool": "click_ui_element"}], obs, context, None)
+    tools.execute.assert_not_called()
+
+
+def test_finish_accepts_only_an_actual_rendered_uia_row() -> None:
+    row = 'TextControl "12" @ (551, 293) ID=NormalOutput'
+    obs = _Observation(MonitorInfo(1, 0, 0, 100, 100), "", "", uia_rows=(f"[33] {row}",))
+    assert ReActEngine._find_finish_evidence(row, obs) == GoalEvidence("uia", row)
+    assert ReActEngine._find_finish_evidence(row.replace('"12"', '"13"'), obs) is None
 
 
 def test_named_task_cannot_send_a_click_to_another_named_window() -> None:

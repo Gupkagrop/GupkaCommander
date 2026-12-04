@@ -36,7 +36,7 @@ from core.consent import consent_deadline, unbound_effect
 from core.failsafe import FailSafeMonitor, get_failsafe_monitor
 from core.memory.memory_manager import MemoryManager
 from core.routing.intent_router import IntentRouter
-from core.uia.uia_controller import UIAutomationManager
+from core.uia.uia_controller import INTERACTIVE_CONTROL_TYPE_IDS, UIAutomationManager
 from core.vision.monitor_manager import MonitorInfo, MonitorManager
 from core.vision.screen_capture import ScreenCapture, norm_to_screen
 from core.vision.som_annotator import SoMAnnotator
@@ -60,6 +60,12 @@ _DRIVER_TAB_NAMES = {
     "драйверы, has notification",
 }
 _READ_ONLY_TOOLS = frozenset({"browser_inspect", "inspect_ui_elements", "wait_seconds"})
+_CLICK_TOOLS = frozenset({"click_ui_element", "click_screen", "click_som", "browser_click"})
+_ORDERED_BUTTON_READOUT = re.compile(
+    r"^последовательно\s+нажми\s+кнопки\s+([^.!?;]+)[.;]\s*"
+    r"(?:прочитай|сообщи|скажи|покажи)\b",
+    re.IGNORECASE,
+)
 
 
 class _UnverifiedCheckpointError(Exception):
@@ -166,6 +172,14 @@ class _RunContext:
     awaiting_visual_confirmation: bool = False
     visual_focus: int | None = None
     named_window_title: str = ""
+    expected_clicks: int = 0
+
+    def readout_due(self) -> bool:
+        """После явной последовательности разрешает чтение итога."""
+        return bool(self.expected_clicks) and sum(
+            step.get("success") is True and step.get("tool") in _CLICK_TOOLS
+            for step in self.steps
+        ) >= self.expected_clicks
 
     def record(self, stage: str, started: float) -> None:
         if self.on_timing is not None:
@@ -187,6 +201,7 @@ class _Observation:
     uia_elements: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     foreground_id: int | None = None
     evidence: tuple[GoalEvidence, ...] = ()
+    uia_rows: tuple[str, ...] = ()
 
 
 class ReActEngine:
@@ -286,7 +301,9 @@ class ReActEngine:
             logger.debug("Ошибка наблюдения Browser CDP: %s", exc)
             return ("", "")
 
-    def _observe_uia(self, monitor: MonitorInfo) -> tuple[str, list[dict[str, Any]]]:
+    def _observe_uia(
+        self, monitor: MonitorInfo, goal: str = ""
+    ) -> tuple[str, list[dict[str, Any]]]:
         """Снимает компактный список интерактивных элементов активного окна через UIA."""
         if self.uia_manager is None:
             return ("", [])
@@ -304,8 +321,9 @@ class ReActEngine:
                 f"[{i}] {el.get('control_type', 'Element')} "
                 f'"{el.get("name") or el.get("automation_id")}" '
                 f"@ {el.get('norm_center', el.get('global_center', (0, 0)))}"
+                + (f" ID={el['automation_id']}" if el.get("automation_id") else "")
                 + (f" значение={str(el['value'])[:200]!r}" if el.get("value") is not None else "")
-                for i, el in enumerate(items[:40], start=1)
+                for i, el in enumerate(self._prioritize_uia(items, goal), start=1)
             ]
             return ("UIA элементы:\n" + "\n".join(lines), items)
         except InterruptedError:
@@ -313,6 +331,27 @@ class ReActEngine:
         except Exception as exc:
             logger.debug("Ошибка наблюдения UIA: %s", exc)
             return ("", [])
+
+    @staticmethod
+    def _prioritize_uia(items: list[dict[str, Any]], goal: str) -> list[dict[str, Any]]:
+        """Сохраняет в кратком наблюдении кнопки цели и видимые текстовые показания."""
+        if len(items) <= 40:
+            return items
+        words = set(re.findall(r"[^\W\d_]+|\d+", goal.casefold()))
+
+        def rank(item: dict[str, Any]) -> int:
+            label = str(item.get("name") or "")
+            identity = re.sub(r"([a-z])([A-Z])", r"\1 \2", str(item.get("automation_id") or ""))
+            tokens = re.findall(r"[^\W\d_]+|\d+", f"{label} {identity}".casefold())
+            return len(words.intersection(tokens))
+
+        interactive = [
+            item for item in items if item.get("control_type_id") in INTERACTIVE_CONTROL_TYPE_IDS
+        ]
+        readable = [item for item in items if item.get("control_type") == "TextControl"]
+        controls = sorted(interactive, key=rank, reverse=True)[:32]
+        text = sorted(readable, key=rank, reverse=True)[:40 - len(controls)]
+        return controls + text if controls or text else items[:40]
 
     def _observe_vision_som(
         self,
@@ -415,7 +454,7 @@ class ReActEngine:
         if cdp_block:
             parts.append(cdp_block)
 
-        uia_block, uia_elements = self._observe_uia(monitor) if not cdp_block else ("", [])
+        uia_block, uia_elements = self._observe_uia(monitor, goal) if not cdp_block else ("", [])
         if uia_block:
             parts.append(uia_block)
 
@@ -445,11 +484,12 @@ class ReActEngine:
             image_region=region if image_b64 else None,
             uia_elements=uia_elements,
             foreground_id=foreground_id,
+            uia_rows=tuple(uia_block.splitlines()[1:]),
             evidence=tuple(
                 [GoalEvidence("dom", line) for line in cdp_block.splitlines()[2:]]
                 + [
                     GoalEvidence("uia", label)
-                    for element in uia_elements[:40]
+                    for element in self._prioritize_uia(uia_elements, goal)
                     for key in ("name", "value")
                     if isinstance(label := element.get(key), str) and label.strip()
                 ]
@@ -730,7 +770,7 @@ class ReActEngine:
     def _unavailable_tools(
         self, goal: str, obs: _Observation, context: _RunContext
     ) -> frozenset[str]:
-        if context.awaiting_visual_confirmation:
+        if context.awaiting_visual_confirmation or context.readout_due():
             return frozenset(
                 schema["function"]["name"]
                 for schema in ToolRegistry.get_openai_tools()
@@ -764,6 +804,9 @@ class ReActEngine:
             return _Outcome("needs_input", summary or "Уточните, как продолжить задачу.")
         if params.get("success") is not True:
             return _Outcome("blocked", summary or "Подтверждение результата не получено.")
+        if context.expected_clicks and not context.readout_due():
+            context.hint = "В указанной последовательности ещё остались нажатия."
+            return None
         resumed_action = any(
             step.get("tool") not in _READ_ONLY_TOOLS
             for step in context.steps[: context.resumed_steps]
@@ -779,12 +822,12 @@ class ReActEngine:
             )
             return None
         citation = str(params.get("evidence", ""))
-        evidence = find_observation_evidence(citation, obs.evidence)
+        evidence = self._find_finish_evidence(citation, obs)
         if evidence is None or context.awaiting_visual_confirmation:
             evidence = self._verify_visual_citation(citation, obs, context)
         resume_observation = context.resume_observation
         if resumed_action and resume_observation is not None and evidence is not None:
-            previous = find_observation_evidence(citation, resume_observation.evidence)
+            previous = self._find_finish_evidence(citation, resume_observation)
             if evidence.kind == "vision" and previous is None:
                 previous = self._verify_visual_citation(citation, resume_observation, context)
             if previous is not None:
@@ -806,6 +849,18 @@ class ReActEngine:
             )
             return None
         return _Outcome("succeeded", summary or evidence.detail, evidence)
+
+    @staticmethod
+    def _find_finish_evidence(citation: str, obs: _Observation) -> GoalEvidence | None:
+        evidence = find_observation_evidence(citation, obs.evidence)
+        if evidence is not None or not 4 <= len(citation) <= 240:
+            return evidence
+        normalized = citation.strip().casefold()
+        for line in obs.uia_rows:
+            row = re.sub(r"^\[\d+\] ", "", line)
+            if normalized in (row.casefold(), line.casefold()):
+                return GoalEvidence("uia", row)
+        return None
 
     def _verify_visual_citation(
         self, citation: str, obs: _Observation, context: _RunContext
@@ -858,7 +913,7 @@ class ReActEngine:
                     context.hint = "Активное окно изменилось. Проверь итог на новом наблюдении."
                     break
                 return self._finish(params, obs, context)
-            if context.awaiting_visual_confirmation:
+            if context.awaiting_visual_confirmation or context.readout_due():
                 break
             if tool == "click_screen" and obs.image_region is not None:
                 resolved = self._resolve_screen_click(params, obs.image_region)
@@ -1006,11 +1061,14 @@ class ReActEngine:
         callback: Callable[[AgentStepEvent], None] | None,
     ) -> _Outcome:
         if goal.casefold().startswith(("в окне", "внутри")):
-            _, context.named_window_title = IntentRouter.extract_window_context(goal)
+            body, context.named_window_title = IntentRouter.extract_window_context(goal)
+            context.expected_clicks = self._ordered_button_count(body)
         title = context.named_window_title
         target = self._named_window(title) if title else None
         if context.named_window_title and target is None:
             return _Outcome("needs_input", f"Уточните окно «{context.named_window_title}».")
+        if target is not None and not self._activate_named_window(target, context):
+            return _Outcome("blocked", f"Активируйте окно «{title}».")
         system_prompt = self._build_system_prompt(goal)
         for step_idx in range(1, 2 * context.max_steps + 1):
             if (
@@ -1051,6 +1109,8 @@ class ReActEngine:
                     )
             try:
                 self._check_budget(context)
+                if context.readout_due():
+                    context.hint = "Нажатия завершены. Прочитай итог из текущего наблюдения."
                 actions = self._plan_step_actions(
                     goal, step_idx, obs, context, system_prompt, callback
                 )
@@ -1073,6 +1133,29 @@ class ReActEngine:
             if name.casefold() == title.casefold()
         ]
         return matches[0] if len(matches) == 1 else None
+
+    @staticmethod
+    def _ordered_button_count(body: str) -> int:
+        """Считает простые явные названия кнопок перед запросом чтения результата."""
+        match = _ORDERED_BUTTON_READOUT.match(body)
+        if not match or any(mark in match[1] for mark in '«»"\''):
+            return 0
+        labels = [label.strip() for label in re.split(r",|\s+и\s+", match[1])]
+        return len(labels) if 2 <= len(labels) <= 12 and all(labels) else 0
+
+    def _activate_named_window(self, hwnd: int, context: _RunContext) -> bool:
+        """Запрашивает перевод окна на передний план и проверяет фактический фокус."""
+        self._check_budget(context)
+        if self.step_verifier.foreground_id() == hwnd:
+            return True
+        self.tool_registry.os_controller.focus_window_handle(hwnd)
+        deadline = min(context.deadline, time.monotonic() + 0.25)
+        while time.monotonic() < deadline:
+            self._check_budget(context)
+            if self.step_verifier.foreground_id() == hwnd:
+                return True
+            self.failsafe_monitor.abort_event.wait(min(0.04, max(0, deadline - time.monotonic())))
+        return False
 
     def _extend_budget(self, context: _RunContext) -> bool:
         if context.extended or not any(step["progress"] for step in context.steps):

@@ -31,6 +31,12 @@ def test_named_window_routes_multiple_clicks_to_agent(router: IntentRouter, sepa
     assert result.query == text
 
 
+def test_ordered_buttons_after_quoted_window_without_comma(router: IntentRouter) -> None:
+    text = "В окне «Калькулятор» последовательно нажми кнопки 7, плюс, 5 и равно."
+    assert router.route(text).tier == ExecutionTier.AUTONOMOUS_AGENT
+    assert router.extract_window_context(text)[1] == "Калькулятор"
+
+
 @pytest.mark.parametrize(
     "text",
     [

@@ -220,10 +220,15 @@ class IntentRouter:
     def _is_named_window_sequence(self, query: str) -> bool:
         """Распознаёт несколько действий в явно названном окне, сохраняя литералы ввода."""
         body, window_title = self.extract_window_context(query)
+        sequential = body.startswith("последовательно ")
+        if sequential:
+            body = body.removeprefix("последовательно ").lstrip()
         if not window_title or not self._LEADING_ACTION_RE.match(body):
             return False
         if self._parse_uia_type_command(body) is not None:
             return False
+        if sequential:
+            return True
         actions = re.sub(r'«[^»]*»|"[^"]*"', "", body)
         if self._SUBSEQUENT_ACTION_RE.search(actions):
             return True
@@ -642,6 +647,14 @@ class IntentRouter:
             Кортеж (очищенная_команда, заголовок_окна).
         """
         clean_text = text.strip()
+        quoted = re.match(
+            r'^(?:в\s+окне|внутри)\s+(?:«([^»]+)»|"([^"]+)")\s*[,;:–-]?\s*(\S.*)$',
+            clean_text,
+            re.IGNORECASE,
+        )
+        if quoted:
+            title = quoted.group(1) or quoted.group(2)
+            return quoted.group(3).strip(), title.strip()
         prefix_pattern = (
             r"^(?:в\s+окне|внутри)\s+([^,:;]+?)"
             r"(?:,\s*|:\s*|-\s*|\s+(?=(?:нажми|кликни|щелкни|введи|напечатай|поставь|сними|убери|отметь)))\s*(.+)$"

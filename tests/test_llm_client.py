@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import requests
 
+from core.agent.tool_registry import ToolRegistry
 from core.brain.llm_client import SYSTEM_TOOLS, FallbackRuleEngine, LocalLLMClient
 
 
@@ -233,6 +234,21 @@ class TestPlanActions:
         assert "open_application" not in names
         assert "open_url" in names
         assert any(tool["function"]["name"] == "open_application" for tool in client.tools)
+
+    def test_planner_requires_finish_when_it_is_the_only_tool(self, client: LocalLLMClient) -> None:
+        client.tools = ToolRegistry.get_openai_tools()
+        response = MagicMock(status_code=200)
+        response.json.return_value = {"choices": []}
+        excluded = frozenset(
+            tool["function"]["name"]
+            for tool in client.tools
+            if tool["function"]["name"] != "finish_task"
+        )
+        with patch.object(client.session, "post", return_value=response) as post:
+            client.plan_actions("Прочитай результат", excluded_tools=excluded)
+        payload = post.call_args.kwargs["json"]
+        assert [tool["function"]["name"] for tool in payload["tools"]] == ["finish_task"]
+        assert payload["tool_choice"] == {"type": "function", "function": {"name": "finish_task"}}
 
     @pytest.mark.parametrize(
         ("prompt", "expected_tool", "param_key", "param_val"),
