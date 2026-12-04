@@ -1417,7 +1417,11 @@ class GupkaCommanderApp(QObject):
                 enabled = False
             self.failsafe_monitor.check_abort()
             suggested = (
-                suggest_application(target, [app.name for app in candidates]) if enabled else None
+                suggest_application(
+                    target, [app.name for app in candidates],
+                    abort_event=self.failsafe_monitor.abort_event,
+                )
+                if enabled else None
             )
             self.failsafe_monitor.check_abort()
             if suggested is not None:

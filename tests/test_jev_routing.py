@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from threading import Event, Lock, Thread
 from unittest.mock import Mock
 
 import pytest
@@ -50,6 +51,45 @@ def test_jev_rejects_scores_outside_probability_range(monkeypatch: pytest.Monkey
     }
     monkeypatch.setattr("core.routing.jev.requests.post", request)
     assert suggest_application("Vidia", ["NVIDIA App", "NVIDIA Control Panel"]) is None
+
+
+def test_cancelled_jev_does_not_wait_or_start_another_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started, release, cancel = Event(), Event(), Event()
+    request_lock = Lock()
+    monkeypatch.setenv("OPENCODE_API_KEY", "fake-key")
+    monkeypatch.setattr("core.routing.jev._REQUEST_IN_FLIGHT", request_lock)
+
+    def request(*_args: object, **_kwargs: object) -> Mock:
+        started.set()
+        assert release.wait(5)
+        response = Mock()
+        response.json.return_value = {
+            "answers": {"app": {"choice": "app_0", "probabilities": {"app_0": 0.99}}}
+        }
+        return response
+
+    http = Mock(side_effect=request)
+    monkeypatch.setattr("core.routing.jev.requests.post", http)
+    candidates = ["NVIDIA App", "NVIDIA Control Panel"]
+    outcomes: list[int | None] = []
+    worker = Thread(
+        target=lambda: outcomes.append(suggest_application("Vidia", candidates, abort_event=cancel))
+    )
+    worker.start()
+    try:
+        assert started.wait(2)
+        cancel.set()
+        worker.join(1)
+        assert outcomes == [None]
+        assert suggest_application("Vidia", candidates, abort_event=Event()) is None
+        http.assert_called_once()
+    finally:
+        release.set()
+        worker.join(2)
+        assert request_lock.acquire(timeout=2)
+        request_lock.release()
 
 
 @pytest.mark.parametrize("llm", [{"jev_routing": False}, []])
