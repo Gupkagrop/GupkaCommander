@@ -12,6 +12,8 @@ class LocalModelSettings:
     api_base: str = "http://127.0.0.1:11434/v1"
     model: str = ""
     supports_images: bool = False
+    cloud_model: str = ""
+    cloud_supports_images: bool = False
 
 
 def parse_local_model_settings(settings: object) -> LocalModelSettings:
@@ -23,21 +25,23 @@ def parse_local_model_settings(settings: object) -> LocalModelSettings:
     if not isinstance(llm, dict):
         raise ValueError("Настройки модели повреждены.")
     source = llm.get("source", "bundled")
-    if not isinstance(source, str) or source not in {"bundled", "ollama", "openrouter"}:
+    if not isinstance(source, str) or source not in {"bundled", "ollama", "openrouter", "hybrid"}:
         raise ValueError("Неизвестный источник модели.")
     url = str(llm.get("api_base", "http://127.0.0.1:11434/v1")).strip().rstrip("/")
     raw_model = llm.get("model", "")
     model = raw_model.strip() if isinstance(raw_model, str) else ""
-    if source == "openrouter":
+    cloud_model = ""
+    if source in {"openrouter", "hybrid"}:
         raw_cloud_model = llm.get("openrouter_model", "")
         cloud_model = raw_cloud_model.strip() if isinstance(raw_cloud_model, str) else ""
         if not cloud_model or len(cloud_model) > 256 or any(ord(char) < 32 for char in cloud_model):
             raise ValueError("Укажите идентификатор модели OpenRouter.")
-        return LocalModelSettings(
-            source, "https://openrouter.ai/api/v1", cloud_model,
-            llm.get("openrouter_supports_images") is True,
-        )
-    if source == "ollama":
+        if source == "openrouter":
+            return LocalModelSettings(
+                source, "https://openrouter.ai/api/v1", cloud_model,
+                llm.get("openrouter_supports_images") is True,
+            )
+    if source in {"ollama", "hybrid"}:
         try:
             parsed = urlsplit(url)
             valid = (
@@ -53,4 +57,7 @@ def parse_local_model_settings(settings: object) -> LocalModelSettings:
             raise ValueError("Укажите локальный HTTP-адрес Ollama с портом и путём /v1.")
         if not model or len(model) > 256 or any(ord(char) < 32 for char in model):
             raise ValueError("Укажите название модели Ollama.")
-    return LocalModelSettings(source, url, model, llm.get("supports_images") is True)
+    return LocalModelSettings(
+        source, url, model, llm.get("supports_images") is True,
+        cloud_model, llm.get("openrouter_supports_images") is True,
+    )

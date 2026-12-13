@@ -99,6 +99,40 @@ def test_visual_finish_requires_matching_line_from_separate_read() -> None:
     assert result.evidence.kind == "vision"
 
 
+def test_hybrid_vision_requires_current_window_and_never_sends_memory() -> None:
+    local = MagicMock()
+    local.supports_images = False
+    cloud = MagicMock()
+    cloud.supports_images = True
+    cloud.plan_actions.return_value = [{"tool": "run_command", "parameters": {}}]
+    verifier = MagicMock()
+    verifier.foreground_id.return_value = 11
+    monitor = MagicMock()
+    monitor.is_interrupted.return_value = False
+    engine = ReActEngine(local, MagicMock(), step_verifier=verifier, failsafe_monitor=monitor,
+                         cloud_vision_client=cloud)
+    region = MonitorInfo(1, 0, 0, 100, 100)
+    obs = _Observation(region, "Текущее окно", "", image_b64="frame", image_region=region,
+                       foreground_id=11)
+    context = _RunContext(time.monotonic() + 5, 2, steps=[{"output": "Личная запись"}])
+    with patch.object(engine, "_window_region", return_value=region), patch.object(
+        engine, "_ocr_prompt", return_value=""
+    ):
+        assert engine._plan_step_actions("Задача", 1, obs, context, "Личная память", None) == []
+        request = cloud.plan_actions.call_args.kwargs
+        assert "Личная запись" not in request["prompt"]
+        assert "Личная память" not in request["system_prompt"]
+        assert request["image_b64"] == "frame"
+        obs.evidence = (GoalEvidence("dom", "Кнопка"),)
+        assert not engine._use_cloud_vision(obs, context)
+        obs.evidence = ()
+        verifier.foreground_id.return_value = 22
+        assert not engine._use_cloud_vision(obs, context)
+        verifier.foreground_id.return_value = 11
+        context.resume_observation = obs
+        assert not engine._use_cloud_vision(obs, context)
+
+
 def test_text_readback_is_exposed_once_and_only_in_the_same_window() -> None:
     engine = ReActEngine(MagicMock(), MagicMock(), step_verifier=MagicMock())
     region = MonitorInfo(1, 0, 0, 100, 100)

@@ -229,9 +229,11 @@ class ReActEngine:
         budget_seconds: float = _DEFAULT_BUDGET_SECONDS,
         checkpoint_store: CheckpointStore | None = None,
         include_memory_context: bool = True,
+        cloud_vision_client: LocalLLMClient | None = None,
     ) -> None:
         """Инициализация ReAct-движка."""
         self.llm_client = llm_client
+        self.cloud_vision_client = cloud_vision_client
         self.tool_registry = tool_registry
         self.memory_manager = memory_manager or tool_registry.memory_manager
         self.include_memory_context = include_memory_context
@@ -733,31 +735,74 @@ class ReActEngine:
         step_prompt = self._build_step_prompt(
             goal, step_idx, context.max_steps, obs, context.steps, context.hint
         )
-        self._emit_event(
-            callback,
-            AgentStepEvent(
-                step_idx, context.max_steps, "LLM", f"Планирование шага {step_idx}", "running"
-            ),
-        )
         started = time.perf_counter()
         kwargs: dict[str, Any] = {}
         # Инъецированные клиенты прежнего интерфейса остаются совместимыми.
-        parameters = inspect.signature(self.llm_client.plan_actions).parameters
+        planner = self.llm_client
+        cloud_tools = frozenset({"finish_task", "click_screen", "click_som", "inspect_ui_elements",
+                                 "click_ui_element", "type_into_ui_element", "type_text",
+                                 "press_key", "scroll_screen", "wait_seconds"})
+        if self._use_cloud_vision(obs, context):
+            assert self.cloud_vision_client is not None
+            planner = self.cloud_vision_client
+            step_prompt = self._build_step_prompt(
+                goal, step_idx, context.max_steps, obs, [], ""
+            )
+            system_prompt = _BASE_REACT_SYSTEM_PROMPT
+        title = (
+            "Планирую визуальный шаг через OpenRouter"
+            if planner is self.cloud_vision_client
+            else f"Планирование шага {step_idx}"
+        )
+        self._emit_event(
+            callback, AgentStepEvent(step_idx, context.max_steps, "LLM", title, "running")
+        )
+        parameters = inspect.signature(planner.plan_actions).parameters
         if "cancelled" in parameters and "deadline" in parameters:
             kwargs.update(cancelled=self.failsafe_monitor.is_interrupted, deadline=context.deadline)
         if "excluded_tools" in parameters:
-            kwargs["excluded_tools"] = self._unavailable_tools(goal, obs, context)
+            excluded = self._unavailable_tools(goal, obs, context)
+            if planner is self.cloud_vision_client:
+                excluded |= frozenset(
+                    schema["function"]["name"] for schema in ToolRegistry.get_openai_tools()
+                    if schema["function"]["name"] not in cloud_tools
+                )
+            kwargs["excluded_tools"] = excluded
         if (
             obs.image_b64 and obs.image_region and not context.awaiting_visual_confirmation
             and not self._filter_som_elements(goal, obs.uia_elements)
         ):
             step_prompt += self._ocr_prompt(obs.image_b64, context)
         try:
-            return self.llm_client.plan_actions(
+            self._check_budget(context)
+            if planner is self.cloud_vision_client and self._focus_changed(obs):
+                return []
+            actions = planner.plan_actions(
                 prompt=step_prompt, image_b64=obs.image_b64, system_prompt=system_prompt, **kwargs
             )
+            if planner is self.cloud_vision_client:
+                return [action for action in actions if action.get("tool") in cloud_tools]
+            return actions
         finally:
             context.record("planning", started)
+
+    def _use_cloud_vision(self, obs: _Observation, context: _RunContext) -> bool:
+        """Выбирает облачное зрение только для актуального кадра целевого окна."""
+        cloud = self.cloud_vision_client
+        if cloud is None or getattr(self.llm_client, "supports_images", True) is not False:
+            return False
+        if getattr(cloud, "supports_images", False) is not True:
+            return False
+        if not (obs.image_b64 and obs.image_region and obs.foreground_id):
+            return False
+        if obs is context.resume_observation or self._focus_changed(obs):
+            return False
+        if self._window_region(obs.foreground_id, obs.monitor) != obs.image_region:
+            return False
+        return context.awaiting_visual_confirmation or (
+            not any(item.kind == "dom" for item in obs.evidence)
+            and len(obs.uia_elements) <= 6
+        )
 
     def _ocr_prompt(self, image_b64: str, context: _RunContext) -> str:
         self._check_budget(context)
@@ -877,7 +922,10 @@ class ReActEngine:
     ) -> GoalEvidence | None:
         """Сверяет дословную строку с отдельным чтением области целевого окна."""
         normalized = " ".join(citation.split()).casefold()
-        read_frame = getattr(self.llm_client, "transcribe_visible_text", None)
+        client = (
+            self.cloud_vision_client if self._use_cloud_vision(obs, context) else self.llm_client
+        )
+        read_frame = getattr(client, "transcribe_visible_text", None)
         if not (obs.image_b64 and obs.image_region and callable(read_frame)):
             return None
         if not 4 <= len(normalized) <= 120:

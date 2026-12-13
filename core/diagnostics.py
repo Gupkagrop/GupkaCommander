@@ -44,6 +44,11 @@ def capture_diagnostics() -> dict[str, object]:
         "external_model": (
             configured.model if configured and configured.source != "bundled" else None
         ),
+        "cloud_vision_model": (
+            configured.cloud_model
+            if configured and configured.source == "hybrid" and configured.cloud_supports_images
+            else None
+        ),
         "projector": str(projector) if projector else None,
         "available_backends": {name: str(binary) for name, binary in manager.model_backends()},
     }

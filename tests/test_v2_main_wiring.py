@@ -100,8 +100,9 @@ def test_ollama_profile_selects_external_client_and_skips_bundled_autostart(
         json.dumps({"models": {"llm": {"source": "ollama", "model": "qwen3:4b"}}}),
         encoding="utf-8",
     )
-    client, source = GupkaCommanderApp._configured_llm_client(IntentRouter())
+    client, source, cloud = GupkaCommanderApp._configured_llm_client(IntentRouter())
     assert source == "ollama"
+    assert cloud is None
     assert client.api_base == "http://127.0.0.1:11434/v1"
     assert client.model_name == "qwen3:4b"
 
@@ -143,6 +144,30 @@ def test_openrouter_uses_profile_key_without_loading_saved_chat(
             stream.assert_called_once_with("Привет", history=None)
     finally:
         app.shutdown()
+
+
+def test_hybrid_uses_local_chat_and_requires_permission_for_cloud_vision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GUPKA_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-key")
+    config = tmp_path / "config" / "settings.json"
+    config.parent.mkdir()
+    llm = {
+        "source": "hybrid",
+        "model": "local-model",
+        "openrouter_model": "vendor/vision",
+        "openrouter_supports_images": False,
+    }
+    for permit in (False, True):
+        llm["openrouter_supports_images"] = permit
+        config.write_text(json.dumps({"models": {"llm": llm}}), encoding="utf-8")
+        local, source, cloud = GupkaCommanderApp._configured_llm_client(IntentRouter())
+        assert source == "hybrid"
+        assert local.dialect == "ollama" and local.model_name == "local-model"
+        assert (cloud is not None) == permit
+        if cloud is not None:
+            assert cloud.dialect == "openrouter" and cloud.model_name == "vendor/vision"
 
 
 def test_casual_chat_uses_history_without_plan_actions(qapp: QApplication, tmp_path: Path) -> None:

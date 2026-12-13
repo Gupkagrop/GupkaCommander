@@ -59,3 +59,19 @@ def test_openrouter_uses_separate_model_and_explicit_image_permission() -> None:
     llm["openrouter_model"] = ""
     with pytest.raises(ValueError):
         parse_local_model_settings({"models": {"llm": llm}})
+
+
+def test_hybrid_requires_both_models_and_preserves_capabilities() -> None:
+    llm = {"source": "hybrid", "model": "local:1", "openrouter_model": "provider/model"}
+    settings = parse_local_model_settings({"models": {"llm": llm}})
+    assert settings.source == "hybrid"
+    assert settings.model == "local:1" and settings.cloud_model == "provider/model"
+    assert not settings.supports_images and not settings.cloud_supports_images
+    llm["openrouter_supports_images"] = True
+    assert parse_local_model_settings({"models": {"llm": llm}}).cloud_supports_images
+    for field in ("model", "openrouter_model"):
+        missing = dict(llm, **{field: ""})
+        with pytest.raises(ValueError):
+            parse_local_model_settings({"models": {"llm": missing}})
+    with pytest.raises(ValueError):
+        parse_local_model_settings({"models": {"llm": dict(llm, api_base="http://remote:80/v1")}})

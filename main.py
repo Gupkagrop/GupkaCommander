@@ -240,8 +240,11 @@ class GupkaCommanderApp(QObject):
         self.app_finder = app_finder or AppFinder()
         self.os_controller = os_controller or OSController()
         self.intent_router = intent_router or IntentRouter()
+        self._cloud_vision_client: LocalLLMClient | None = None
         if llm_client is None:
-            self.llm_client, self._model_source = self._configured_llm_client(self.intent_router)
+            self.llm_client, self._model_source, self._cloud_vision_client = (
+                self._configured_llm_client(self.intent_router)
+            )
         else:
             self.llm_client, self._model_source = llm_client, "bundled"
         self.vision_agent = vision_agent or VisionAgent()
@@ -362,6 +365,7 @@ class GupkaCommanderApp(QObject):
                 failsafe_monitor=self.failsafe_monitor,
                 checkpoint_store=self._checkpoint_store,
                 include_memory_context=self._model_source != "openrouter",
+                cloud_vision_client=self._cloud_vision_client,
             )
         except Exception as exc:
             logger.warning("Не удалось инициализировать ReActEngine: %s", exc)
@@ -369,15 +373,17 @@ class GupkaCommanderApp(QObject):
         return self.react_engine
 
     @staticmethod
-    def _configured_llm_client(router: IntentRouter) -> tuple[LocalLLMClient, str]:
+    def _configured_llm_client(
+        router: IntentRouter,
+    ) -> tuple[LocalLLMClient, str, LocalLLMClient | None]:
         """Создаёт клиент, выбранный в профиле при запуске приложения."""
         try:
             path = get_config_path("settings.json")
             settings = parse_local_model_settings(json.loads(path.read_text(encoding="utf-8")))
         except (OSError, ValueError) as exc:
             logger.warning("Не удалось прочитать настройки текстовой модели: %s", exc)
-            return LocalLLMClient(router=router), "bundled"
-        if settings.source == "ollama":
+            return LocalLLMClient(router=router), "bundled", None
+        if settings.source in {"ollama", "hybrid"}:
             client = LocalLLMClient(
                 api_base=settings.api_base,
                 model_name=settings.model,
@@ -385,7 +391,18 @@ class GupkaCommanderApp(QObject):
                 dialect="ollama",
                 supports_images=settings.supports_images,
             )
-            return client, "ollama"
+            cloud = None
+            if settings.source == "hybrid" and not settings.supports_images:
+                key = GupkaCommanderApp._openrouter_key()
+                if key and settings.cloud_supports_images:
+                    cloud = LocalLLMClient(
+                        model_name=settings.cloud_model,
+                        router=router,
+                        dialect="openrouter",
+                        api_key=key,
+                        supports_images=True,
+                    )
+            return client, settings.source, cloud
         if settings.source == "openrouter":
             client = LocalLLMClient(
                 model_name=settings.model,
@@ -394,8 +411,8 @@ class GupkaCommanderApp(QObject):
                 api_key=GupkaCommanderApp._openrouter_key(),
                 supports_images=settings.supports_images,
             )
-            return client, "openrouter"
-        return LocalLLMClient(router=router), "bundled"
+            return client, "openrouter", None
+        return LocalLLMClient(router=router), "bundled", None
 
     @staticmethod
     def _openrouter_key() -> str:

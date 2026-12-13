@@ -520,7 +520,8 @@ class SettingsDialog(QDialog):
         self.llm_source_combo = QComboBox(card)
         _populate_combo(
             self.llm_source_combo,
-            (("Встроенная", "bundled"), ("Ollama", "ollama"), ("OpenRouter", "openrouter")),
+            (("Встроенная", "bundled"), ("Ollama", "ollama"),
+             ("OpenRouter", "openrouter"), ("Комбинированная", "hybrid")),
             str(llm_cfg.get("source", "bundled")),
         )
         self.llm_api_input = QLineEdit(
@@ -542,6 +543,8 @@ class SettingsDialog(QDialog):
         source_form.addRow("", self.cloud_images_cb)
         cloud_hint = QLabel(
             "OpenRouter получает текст задачи и данные интерфейса. "
+            "В комбинированном режиме данные выбранного окна и снимок передаются "
+            "только для зрительных шагов. "
             "Ключ OPENROUTER_API_KEY задаётся в окружении или .env каталога данных.",
             card,
         )
@@ -567,11 +570,12 @@ class SettingsDialog(QDialog):
         layout.addWidget(self.llm_autostart_cb)
 
         def update_source() -> None:
-            external = _combo_value(self.llm_source_combo, "bundled") == "ollama"
+            source = _combo_value(self.llm_source_combo, "bundled")
+            external = source in {"ollama", "hybrid"}
             self.llm_api_input.setEnabled(external)
             self.llm_model_input.setEnabled(external)
             self.llm_images_cb.setEnabled(external)
-            cloud = _combo_value(self.llm_source_combo, "bundled") == "openrouter"
+            cloud = source in {"openrouter", "hybrid"}
             self.cloud_model_input.setEnabled(cloud)
             self.cloud_images_cb.setEnabled(cloud)
             self.llm_autostart_cb.setEnabled(not external and not cloud)
