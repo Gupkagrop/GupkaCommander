@@ -175,6 +175,7 @@ class _RunContext:
     visual_focus: int | None = None
     named_window_title: str = ""
     expected_clicks: int = 0
+    scenario_hints: tuple[str, ...] = ()
     text_readback: tuple[int, GoalEvidence] | None = None
 
     def readout_due(self) -> bool:
@@ -1135,6 +1136,12 @@ class ReActEngine:
         if target is not None and not self._activate_named_window(target, context):
             return _Outcome("blocked", f"Активируйте окно «{title}».")
         system_prompt = self._build_system_prompt(goal)
+        if context.scenario_hints:
+            hints = "\n".join(context.scenario_hints)
+            system_prompt += (
+                "\n\nШаги прошлого подтверждённого запуска приведены для справки. "
+                "Проверяй текущее состояние и запрашивай подтверждения заново.\n" + hints
+            )
         for step_idx in range(1, 2 * context.max_steps + 1):
             if (
                 step_idx > context.max_steps and not context.extended
@@ -1331,12 +1338,14 @@ class ReActEngine:
         on_timing: TimingCallback | None = None,
         resume_id: str | None = None,
         resume_confirmed: bool = False,
+        scenario_hints: tuple[str, ...] = (),
     ) -> ReActRunResult:
         """Запускает цикл действий и формирует проверяемый итог."""
         clean_goal = goal.strip()
         started = time.perf_counter()
         self.step_verifier.reset()
         context = _RunContext(time.monotonic() + self.budget_seconds, self.max_steps, on_timing)
+        context.scenario_hints = scenario_hints
         try:
             if resume_id is not None:
                 if (

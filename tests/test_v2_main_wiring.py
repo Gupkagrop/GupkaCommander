@@ -22,6 +22,7 @@ import pytest
 from PySide6.QtWidgets import QApplication
 
 from core.agent.react_loop import AgentStepEvent, ReActEngine
+from core.agent.scenario_store import ScenarioStore
 from core.app_finder import AppFinder
 from core.brain.llama_manager import LlamaServerManager
 from core.brain.llm_client import LocalLLMClient
@@ -190,6 +191,38 @@ def test_memory_dialog_blocks_new_commands_and_clears_session_on_reset(
         assert not app._memory_dialog_open
         assert not app._last_agent_goal
         assert not app.spotlight_bar.chat_drawer.get_messages_count()
+    finally:
+        app.shutdown()
+
+
+def test_scenario_runs_as_new_agent_task_after_dialog_closes(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GUPKA_DATA_DIR", str(tmp_path))
+    app, _, _, _, _ = _build_app(qapp, tmp_path)
+    scenario = ScenarioStore(tmp_path / "isolated.db").save(
+        "Повтор окна",
+        "В окне Тест нажми Далее и прочитай итог",
+        [{"tool": "click_ui_element", "success": True, "progress": True,
+          "params": {"element_name": "Далее"}}],
+    )
+    try:
+        with (
+            patch("gui.scenario_dialog.ScenarioDialog") as dialog,
+            patch.object(app, "execute_command_async") as start,
+        ):
+            dialog.return_value.selected_scenario = scenario
+            dialog.return_value.exec.side_effect = lambda: app._scenario_dialog_open
+            app.tray_manager.scenarios_triggered.emit()
+            start.assert_called_once_with(scenario.goal, scenario=scenario)
+        assert not app._scenario_dialog_open
+        with (
+            patch.object(app, "_handle_autonomous_agent", return_value="Проверено") as run,
+            patch.object(app, "_dispatch_command") as dispatch,
+        ):
+            assert app.execute_command(scenario.goal, scenario=scenario) == "Проверено"
+            run.assert_called_once_with(scenario.goal, scenario_hints=scenario.hints)
+            dispatch.assert_not_called()
     finally:
         app.shutdown()
 

@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import queue
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -28,11 +29,12 @@ from typing import Any
 
 from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 from uiautomation import UIAutomationInitializerInThread
 
 from core.agent.checkpoint_store import CheckpointStore
 from core.agent.react_loop import AgentStepEvent, ReActEngine
+from core.agent.scenario_store import Scenario, ScenarioStore
 from core.agent.step_verifier import StepVerifier
 from core.agent.tool_registry import ToolRegistry
 from core.app_finder import AppFinder, AppInfo
@@ -284,6 +286,8 @@ class GupkaCommanderApp(QObject):
         self._is_shutting_down: bool = False
         self._is_executing_command: bool = False
         self._memory_dialog_open = False
+        self._scenario_dialog_open = False
+        self._scenario_candidate: tuple[str, list[dict[str, Any]]] | None = None
         self._last_agent_goal: str = ""
         self._applying_ui_settings: bool = False
         self._voice_was_running_before_delete: bool = False
@@ -526,6 +530,8 @@ class GupkaCommanderApp(QObject):
             self.tray_manager.settings_triggered.connect(self.open_settings_dialog)
         if hasattr(self.tray_manager, "memory_triggered"):
             self.tray_manager.memory_triggered.connect(self.open_memory_dialog)
+        if hasattr(self.tray_manager, "scenarios_triggered"):
+            self.tray_manager.scenarios_triggered.connect(self.open_scenarios_dialog)
         self.tray_manager.quit_requested.connect(self.shutdown)
 
         # Корректное завершение при закрытии приложения
@@ -833,18 +839,20 @@ class GupkaCommanderApp(QObject):
             return
         self.execute_command(text)
 
-    def execute_command_async(self, text: str, trace: TaskTrace | None = None) -> bool:
+    def execute_command_async(
+        self, text: str, trace: TaskTrace | None = None, *, scenario: Scenario | None = None
+    ) -> bool:
         """Запускает выполнение команды в фоновом QThread без блокировки GUI.
 
         Returns:
             True, если фоновый воркер запущен; False, если текст пуст или команда уже выполняется.
         """
-        clean_text = text.strip()
+        clean_text = (scenario.goal if scenario is not None else text).strip()
         if not clean_text:
             return False
 
         with self._execution_lock:
-            if self._memory_dialog_open:
+            if self._memory_dialog_open or self._scenario_dialog_open:
                 return False
             is_busy = self._is_executing_command or (
                 self._command_worker is not None and self._command_worker.isRunning()
@@ -859,10 +867,13 @@ class GupkaCommanderApp(QObject):
         self._abort_audio_handled = False
         if type(self.spotlight_bar) is SpotlightBar:
             self.spotlight_bar.show_quick_result("Команда принята")
-            self.spotlight_bar.restore_target_focus()
+            if scenario is None:
+                self.spotlight_bar.restore_target_focus()
         trace.mark("accepted")
         worker = CommandWorker(
-            lambda command: self.execute_command(command, trace), clean_text, parent=self
+            lambda command: self.execute_command(command, trace, scenario=scenario),
+            clean_text,
+            parent=self,
         )
         self._command_worker = worker
         worker.start()
@@ -876,7 +887,7 @@ class GupkaCommanderApp(QObject):
             text: Распознанный текст речи.
         """
         clean_text = text.strip()
-        if not clean_text or self._memory_dialog_open:
+        if not clean_text or self._memory_dialog_open or self._scenario_dialog_open:
             return
 
         trace = TaskTrace()
@@ -887,7 +898,9 @@ class GupkaCommanderApp(QObject):
             return
         self.execute_command(clean_text)
 
-    def execute_command(self, text: str, trace: TaskTrace | None = None) -> str:
+    def execute_command(
+        self, text: str, trace: TaskTrace | None = None, *, scenario: Scenario | None = None
+    ) -> str:
         """
         Основной цикл исполнения команды пользователя.
 
@@ -903,7 +916,7 @@ class GupkaCommanderApp(QObject):
         Returns:
             str: Текст ответа ассистента.
         """
-        clean_text = text.strip()
+        clean_text = (scenario.goal if scenario is not None else text).strip()
         if not clean_text:
             return ""
 
@@ -911,6 +924,8 @@ class GupkaCommanderApp(QObject):
         with self._execution_lock:
             if self._memory_dialog_open:
                 return "Закройте окно памяти и повторите команду."
+            if self._scenario_dialog_open:
+                return "Закройте окно сценариев и повторите команду."
             if self._is_executing_command:
                 logger.warning("Повторный запрос отклонён: команда выполняется")
                 msg = "Предыдущая операция еще не завершена. Пожалуйста, подождите."
@@ -948,7 +963,7 @@ class GupkaCommanderApp(QObject):
                 logger.debug("Ошибка сброса FailSafe: %s", exc)
 
             route = self.intent_router.route(clean_text)
-            self._compact_task = route.tier == ExecutionTier.FAST_PATH
+            self._compact_task = scenario is None and route.tier == ExecutionTier.FAST_PATH
             # Добавляем сообщение пользователя в историю
             self._emit_chat_message("user", clean_text, status="done")
             self._emit_clear_input()
@@ -972,7 +987,11 @@ class GupkaCommanderApp(QObject):
                 lease = self.model_lifecycle.reserve() if self.model_lifecycle else nullcontext()
                 with lease:
                     self.failsafe_monitor.check_abort()
-                    response_text = self._dispatch_command(clean_text, route=route)
+                    response_text = (
+                        self._handle_autonomous_agent(scenario.goal, scenario_hints=scenario.hints)
+                        if scenario is not None
+                        else self._dispatch_command(clean_text, route=route)
+                    )
                     self.failsafe_monitor.check_abort()
             except InterruptedError:
                 logger.warning("Исполнение команды прервано пользователем (FailSafe).")
@@ -1250,7 +1269,12 @@ class GupkaCommanderApp(QObject):
         return self._handle_autonomous_agent(checkpoint.goal, resume_id=checkpoint.run_id)
 
     def _handle_autonomous_agent(
-        self, text: str, *, remember_goal: bool = True, resume_id: str | None = None
+        self,
+        text: str,
+        *,
+        remember_goal: bool = True,
+        resume_id: str | None = None,
+        scenario_hints: tuple[str, ...] | None = None,
     ) -> str:
         """Запускает ReActEngine с живыми StepCard/AgentMiniBar; при недоступной LLM — fallback."""
         if remember_goal and text.strip():
@@ -1262,20 +1286,27 @@ class GupkaCommanderApp(QObject):
         if engine is None or (not is_driver_check(text) and not self._ensure_model_ready()):
             if resume_id is not None:
                 return "Продолжение отложено. Локальная модель пока недоступна."
+            if scenario_hints is not None:
+                return "Сценарий не запущен. Для проверки шагов нужна доступная модель."
             if self._model_source != "bundled":
                 return self._external_model_unavailable()
             return self._handle_ai_cognitive(text)
 
         self._agent_step_cards.clear()
         try:
-            if type(engine) is ReActEngine and (self._task_trace or resume_id):
+            if type(engine) is ReActEngine and (
+                self._task_trace or resume_id or scenario_hints is not None
+            ):
                 result = engine.run_task(
                     text,
                     on_step_event=self._emit_agent_step,
                     on_timing=self._task_trace.mark if self._task_trace else None,
                     resume_id=resume_id,
                     resume_confirmed=resume_id is not None,
+                    scenario_hints=scenario_hints or (),
                 )
+                if result.status == "succeeded" and result.evidence and result.steps:
+                    self._scenario_candidate = (text, result.steps)
                 if self._task_trace:
                     self._task_trace.mark(result.status)
                 if result.evidence and result.evidence.detail not in result.summary:
@@ -2221,7 +2252,7 @@ class GupkaCommanderApp(QObject):
         from gui.memory_dialog import MemoryDialog
 
         with self._execution_lock:
-            if self._memory_dialog_open:
+            if self._memory_dialog_open or self._scenario_dialog_open:
                 return
             worker = self._command_worker
             busy = self._is_executing_command or (worker is not None and worker.isRunning())
@@ -2244,12 +2275,43 @@ class GupkaCommanderApp(QObject):
         """Удаляет копии истории и последней команды из текущего сеанса."""
         self._last_agent_goal = ""
         self._task_goal = ""
+        self._scenario_candidate = None
         self._pending_apps.clear()
         self._agent_step_cards.clear()
         self.spotlight_bar.chat_drawer.clear()
         self.spotlight_bar.clear_input()
         self.spotlight_bar.show_quick_result("")
         self._refresh_context_chips()
+
+    def open_scenarios_dialog(self) -> None:
+        """Открывает сохранённые сценарии между задачами."""
+        from gui.scenario_dialog import ScenarioDialog
+
+        with self._execution_lock:
+            if self._memory_dialog_open or self._scenario_dialog_open:
+                return
+            worker = self._command_worker
+            busy = self._is_executing_command or (worker is not None and worker.isRunning())
+            if not busy:
+                self._scenario_dialog_open = True
+        if busy:
+            self.spotlight_bar.show_quick_result(
+                "Дождитесь завершения команды и откройте сценарии."
+            )
+            return
+        try:
+            store = ScenarioStore(get_database_path("scenarios.db"))
+            dialog = ScenarioDialog(store, self._scenario_candidate)
+            dialog.exec()
+        except (OSError, sqlite3.Error, ValueError):
+            QMessageBox.warning(None, "Сценарии", "Не удалось открыть хранилище сценариев.")
+            return
+        finally:
+            with self._execution_lock:
+                self._scenario_dialog_open = False
+        if dialog.selected_scenario is not None:
+            scenario = dialog.selected_scenario
+            self.execute_command_async(scenario.goal, scenario=scenario)
 
     def open_settings_dialog(self) -> None:
         """Открывает окно системных настроек GupkaCommander."""

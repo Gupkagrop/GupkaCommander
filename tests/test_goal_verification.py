@@ -1,10 +1,15 @@
 """Регрессии подтверждения результата по данным интерфейса Windows."""
 
 import time
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from core.agent.checkpoint_store import CheckpointStore
 from core.agent.goal_verification import GoalEvidence, driver_status, find_app_window
 from core.agent.react_loop import ReActEngine, _Observation, _RunContext
+from core.agent.scenario_store import ScenarioStore
+from core.agent.step_verifier import StateSnapshot, VerificationResult
+from core.agent.tool_registry import ToolRegistry
 from core.vision.monitor_manager import MonitorInfo
 from core.vision.screen_capture import ScreenFrame
 
@@ -97,6 +102,43 @@ def test_visual_finish_requires_matching_line_from_separate_read() -> None:
     assert result is not None
     assert result.evidence is not None
     assert result.evidence.kind == "vision"
+
+
+def test_scenario_runs_request_fresh_consent_for_the_current_window(tmp_path: Path) -> None:
+    scenario = ScenarioStore(tmp_path / "scenarios.db").save("Документ", "Закрой Документ", [])
+    window = (123, 10, 20, "Class", "Документ")
+    controller = MagicMock()
+    controller.window_for_closing.return_value = window
+    confirm = MagicMock(return_value=False)
+    failsafe = MagicMock()
+    failsafe.is_interrupted.return_value = False
+    registry = ToolRegistry(
+        os_controller=controller, failsafe_monitor=failsafe, consent_confirm=confirm
+    )
+    verifier = MagicMock()
+    verifier.foreground_id.return_value = window[0]
+    verifier.verify_step.return_value = VerificationResult(False, False, False)
+    engine = ReActEngine(
+        MagicMock(), registry, step_verifier=verifier, failsafe_monitor=failsafe,
+        checkpoint_store=CheckpointStore(tmp_path / "checkpoints.db"),
+    )
+    obs = _Observation(MonitorInfo(1, 0, 0, 100, 100), "Документ", "", foreground_id=123)
+    plan = [
+        {"tool": "window_control", "parameters": {"action": "close", "target_window": "Документ"}}
+    ]
+    with (
+        patch.object(engine, "_observe", return_value=obs),
+        patch.object(engine, "_snapshot", return_value=StateSnapshot(foreground_id=123)),
+        patch.object(engine, "_plan_step_actions", return_value=plan),
+    ):
+        first = engine.run_task(scenario.goal, scenario_hints=scenario.hints)
+        second = engine.run_task(scenario.goal, scenario_hints=scenario.hints)
+
+    assert first.status == second.status == "blocked"
+    assert first.checkpoint_id and second.checkpoint_id
+    assert first.checkpoint_id != second.checkpoint_id
+    assert confirm.call_count == 2
+    controller.close_confirmed_window.assert_not_called()
 
 
 def test_hybrid_vision_requires_current_window_and_never_sends_memory() -> None:
