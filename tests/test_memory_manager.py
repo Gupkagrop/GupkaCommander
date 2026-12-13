@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -165,3 +167,54 @@ def test_format_system_prompt_context(memory_mgr: MemoryManager) -> None:
 
     # Проверка ограничения max_facts <= 0
     assert memory_mgr.format_system_prompt_context(max_facts=0) == ""
+
+
+def test_memory_edits_check_versions_and_update_search(tmp_path: Path) -> None:
+    db_path = tmp_path / 'memory.db'
+    with MemoryManager(db_path) as memory:
+        memory.set_fact('editor', 'first', category='tools')
+        assert not memory.edit_fact('editor', 'second', expected='stale')
+        assert memory.edit_fact('editor', 'second', expected='first')
+        assert memory.list_facts(category='tools') == {'editor': 'second'}
+        assert not memory.delete_fact('editor', expected='first')
+        note_id = memory.add_note('oldword', tags=['work'])
+        assert memory.complete_note(note_id)
+        version = memory.note_for_deletion(note_id)
+        assert version is not None
+        assert memory.edit_note(note_id, 'newword', expected=version)
+        assert not memory.edit_note(note_id, 'other', expected=version)
+    with MemoryManager(db_path) as memory:
+        assert memory.list_notes(query='oldword', only_active=False) == []
+        note = memory.list_notes(query='newword', only_active=False)[0]
+        assert note['tags'] == ['work'] and note['is_done']
+        assert memory.delete_fact('editor', expected='second')
+
+
+def test_reset_personal_context_clears_search_indexes_atomically(tmp_path: Path) -> None:
+    db_path = tmp_path / 'memory.db'
+    with MemoryManager(db_path) as memory:
+        memory.set_fact('name', 'Alex')
+        memory.add_note('uniquenote')
+        memory.log_turn('user', 'uniqueconversation')
+        memory.save_episode('uniqueepisode', [], 'done', True)
+        memory.save_summary('summary', '1')
+        memory._conn.execute(
+            "CREATE TRIGGER reject_reset BEFORE DELETE ON task_episodes "
+            "BEGIN SELECT RAISE(ABORT, 'reject'); END"
+        )
+        memory._conn.commit()
+        with pytest.raises(sqlite3.IntegrityError):
+            memory.reset_personal_context()
+        assert memory.get_fact('name') == 'Alex'
+        assert memory.list_notes(query='uniquenote')
+        memory._conn.execute('DROP TRIGGER reject_reset')
+        memory._conn.commit()
+        memory.reset_personal_context()
+    with MemoryManager(db_path) as memory:
+        assert not memory.list_facts()
+        assert not memory.list_notes(query='uniquenote')
+        assert not memory.search_conversations('uniqueconversation')
+        assert not memory.recall_episodes('uniqueepisode')
+        assert not memory.get_recent_summaries()
+        memory.add_note('uniquenote')
+        assert memory.list_notes(query='uniquenote')

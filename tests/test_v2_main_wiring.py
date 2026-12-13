@@ -170,6 +170,30 @@ def test_hybrid_uses_local_chat_and_requires_permission_for_cloud_vision(
             assert cloud.dialect == "openrouter" and cloud.model_name == "vendor/vision"
 
 
+def test_memory_dialog_blocks_new_commands_and_clears_session_on_reset(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    app, _, _, _, _ = _build_app(qapp, tmp_path)
+    app._last_agent_goal = "Прошлая команда"
+    app.spotlight_bar.chat_drawer.add_message(role="assistant", text="Личная история")
+
+    def run_dialog() -> None:
+        assert not app.execute_command_async("Открой Блокнот")
+        assert "окно памяти" in app.execute_command("Открой Блокнот")
+        constructor.call_args.kwargs["on_reset"]()
+
+    try:
+        with patch("gui.memory_dialog.MemoryDialog") as constructor:
+            constructor.return_value.exec.side_effect = run_dialog
+            app.tray_manager.memory_triggered.emit()
+            constructor.assert_called_once()
+        assert not app._memory_dialog_open
+        assert not app._last_agent_goal
+        assert not app.spotlight_bar.chat_drawer.get_messages_count()
+    finally:
+        app.shutdown()
+
+
 def test_casual_chat_uses_history_without_plan_actions(qapp: QApplication, tmp_path: Path) -> None:
     """CASUAL_CHAT передает историю из MemoryManager и не вызывает plan_actions или ReAct."""
     mock_llm = MagicMock(spec=LocalLLMClient)

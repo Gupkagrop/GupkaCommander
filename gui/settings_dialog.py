@@ -307,6 +307,7 @@ class SettingsDialog(QDialog):
         parent: QWidget | None = None,
         *,
         theme_tokens: ThemeTokens | None = None,
+        on_open_memory: Callable[[], None] | None = None,
     ) -> None:
         """Инициализация окна настроек с поддержкой внедрения путей и темы для тестов."""
         super().__init__(parent)
@@ -315,6 +316,7 @@ class SettingsDialog(QDialog):
         )
         self._dep_manager = dep_manager or DependencyManager()
         self._on_open_models = on_open_models
+        self._on_open_memory = on_open_memory
         self._data: dict[str, Any] = self._load_settings()
 
         if theme_tokens is not None:
@@ -598,6 +600,11 @@ class SettingsDialog(QDialog):
         self.manage_models_btn = QPushButton("Модели и зависимости...", self)
         self.manage_models_btn.clicked.connect(self._handle_open_models)
         row.addWidget(self.manage_models_btn)
+
+        if self._on_open_memory is not None:
+            memory_btn = QPushButton("Память...", self)
+            memory_btn.clicked.connect(self._on_open_memory)
+            row.addWidget(memory_btn)
 
         self.open_data_dir_btn = QPushButton("Открыть папку данных", self)
         self.open_data_dir_btn.clicked.connect(self._handle_open_data_dir)

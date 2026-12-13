@@ -46,6 +46,7 @@ class TrayManager(QObject):
     models_triggered = Signal()
     release_vram_triggered = Signal()
     settings_triggered = Signal()
+    memory_triggered = Signal()
     quit_requested = Signal()
 
     DEFAULT_ICON_PATH: Path = get_icon_path()
@@ -108,6 +109,10 @@ class TrayManager(QObject):
         self._settings_action = QAction("Настройки...", self)
         self._settings_action.triggered.connect(self._on_settings_triggered)
         self._menu.addAction(self._settings_action)
+
+        memory_action = QAction("Память...", self)
+        memory_action.triggered.connect(self.memory_triggered.emit)
+        self._menu.addAction(memory_action)
 
         self._menu.addSeparator()
 

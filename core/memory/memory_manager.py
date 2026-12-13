@@ -154,7 +154,19 @@ class MemoryManager:
             rows = cursor.fetchall()
             return {str(row["key"]): str(row["value"]) for row in rows}
 
-    def delete_fact(self, key: str) -> bool:
+    def edit_fact(self, key: str, value: str, *, expected: str | None = None) -> bool:
+        """Обновляет значение существующего факта с проверкой прежнего значения."""
+        if not key.strip() or not value.strip():
+            raise ValueError("Ключ и значение факта не могут быть пустыми.")
+        sql = "UPDATE user_facts SET value = ?, updated_at = ? WHERE key = ?"
+        params: tuple[str, ...] = (value.strip(), get_utc_now_iso(), key.strip())
+        if expected is not None:
+            sql += " AND value = ?"
+            params += (expected,)
+        with self._lock, transaction(self._conn):
+            return self._conn.execute(sql, params).rowcount > 0
+
+    def delete_fact(self, key: str, *, expected: str | None = None) -> bool:
         """Удаляет факт по ключу.
 
         Args:
@@ -168,10 +180,12 @@ class MemoryManager:
             return False
 
         with self._lock, transaction(self._conn):
-            cursor = self._conn.execute(
-                "DELETE FROM user_facts WHERE key = ?",
-                (clean_key,),
-            )
+            if expected is None:
+                cursor = self._conn.execute("DELETE FROM user_facts WHERE key = ?", (clean_key,))
+            else:
+                cursor = self._conn.execute(
+                    "DELETE FROM user_facts WHERE key = ? AND value = ?", (clean_key, expected)
+                )
             return cursor.rowcount > 0
 
     def add_note(self, content: str, tags: list[str] | None = None) -> int:
@@ -309,6 +323,28 @@ class MemoryManager:
                 (now_iso, note_id),
             )
             return cursor.rowcount > 0
+
+    def edit_note(
+        self, note_id: int, content: str, *, expected: tuple[str, str, str] | None = None
+    ) -> bool:
+        """Изменяет текст заметки, проверяя её версию при наличии ожидаемых данных."""
+        if not content.strip():
+            raise ValueError("Текст заметки не может быть пустым.")
+        sql = "UPDATE notes SET content = ?, updated_at = ? WHERE id = ?"
+        params: tuple[str | int, ...] = (content.strip(), get_utc_now_iso(), note_id)
+        if expected is not None:
+            sql += " AND content = ? AND created_at = ? AND updated_at = ?"
+            params += expected
+        with self._lock, transaction(self._conn):
+            return self._conn.execute(sql, params).rowcount > 0
+
+    def reset_personal_context(self) -> None:
+        """Атомарно очищает записи персональной памяти и связанные индексы."""
+        with self._lock, transaction(self._conn):
+            for table in (
+                "user_facts", "notes", "conversations", "task_episodes", "memory_summaries"
+            ):
+                self._conn.execute(f"DELETE FROM {table}")
 
     def note_for_deletion(self, note_id: int) -> tuple[str, str, str] | None:
         """Читает содержимое и версию заметки для подтверждения удаления."""

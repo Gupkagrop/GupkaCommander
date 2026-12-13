@@ -283,6 +283,7 @@ class GupkaCommanderApp(QObject):
         self._audio_streamed: bool = False
         self._is_shutting_down: bool = False
         self._is_executing_command: bool = False
+        self._memory_dialog_open = False
         self._last_agent_goal: str = ""
         self._applying_ui_settings: bool = False
         self._voice_was_running_before_delete: bool = False
@@ -523,6 +524,8 @@ class GupkaCommanderApp(QObject):
             self.tray_manager.models_triggered.connect(self.open_dependency_manager)
         if hasattr(self.tray_manager, "settings_triggered"):
             self.tray_manager.settings_triggered.connect(self.open_settings_dialog)
+        if hasattr(self.tray_manager, "memory_triggered"):
+            self.tray_manager.memory_triggered.connect(self.open_memory_dialog)
         self.tray_manager.quit_requested.connect(self.shutdown)
 
         # Корректное завершение при закрытии приложения
@@ -841,6 +844,8 @@ class GupkaCommanderApp(QObject):
             return False
 
         with self._execution_lock:
+            if self._memory_dialog_open:
+                return False
             is_busy = self._is_executing_command or (
                 self._command_worker is not None and self._command_worker.isRunning()
             )
@@ -871,7 +876,7 @@ class GupkaCommanderApp(QObject):
             text: Распознанный текст речи.
         """
         clean_text = text.strip()
-        if not clean_text:
+        if not clean_text or self._memory_dialog_open:
             return
 
         trace = TaskTrace()
@@ -904,6 +909,8 @@ class GupkaCommanderApp(QObject):
 
         # Защита от одновременного выполнения команд и реентрантности
         with self._execution_lock:
+            if self._memory_dialog_open:
+                return "Закройте окно памяти и повторите команду."
             if self._is_executing_command:
                 logger.warning("Повторный запрос отклонён: команда выполняется")
                 msg = "Предыдущая операция еще не завершена. Пожалуйста, подождите."
@@ -2209,12 +2216,49 @@ class GupkaCommanderApp(QObject):
         )
         dialog.exec()
 
+    def open_memory_dialog(self) -> None:
+        """Открывает память между командами, чтобы сброс не пересекался с записью истории."""
+        from gui.memory_dialog import MemoryDialog
+
+        with self._execution_lock:
+            if self._memory_dialog_open:
+                return
+            worker = self._command_worker
+            busy = self._is_executing_command or (worker is not None and worker.isRunning())
+            if not busy:
+                self._memory_dialog_open = True
+        if busy:
+            self.spotlight_bar.show_quick_result("Дождитесь завершения команды и откройте память.")
+            return
+        try:
+            MemoryDialog(
+                self.memory_manager,
+                on_changed=self._refresh_context_chips,
+                on_reset=self._clear_memory_view,
+            ).exec()
+        finally:
+            with self._execution_lock:
+                self._memory_dialog_open = False
+
+    def _clear_memory_view(self) -> None:
+        """Удаляет копии истории и последней команды из текущего сеанса."""
+        self._last_agent_goal = ""
+        self._task_goal = ""
+        self._pending_apps.clear()
+        self._agent_step_cards.clear()
+        self.spotlight_bar.chat_drawer.clear()
+        self.spotlight_bar.clear_input()
+        self.spotlight_bar.show_quick_result("")
+        self._refresh_context_chips()
+
     def open_settings_dialog(self) -> None:
         """Открывает окно системных настроек GupkaCommander."""
         from gui.settings_dialog import SettingsDialog
 
         prev_tts = str(getattr(self.voice_pipeline, "_tts_engine", "")).strip().lower()
-        dialog = SettingsDialog(on_open_models=self.open_dependency_manager)
+        dialog = SettingsDialog(
+            on_open_models=self.open_dependency_manager, on_open_memory=self.open_memory_dialog
+        )
         dialog.exec()
         self._apply_ui_settings()
 
