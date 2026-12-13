@@ -64,6 +64,20 @@ def corpus() -> list[VoiceCase]:
     return [VoiceCase(target, phrase, kind) for target, phrase, kind in cases]
 
 
+def english_corpus() -> list[VoiceCase]:
+    """Команды для отдельной проверки английского распознавания."""
+    return [
+        VoiceCase("notepad", "Open Notepad", "app"),
+        VoiceCase("calculator", "Launch Calculator", "app"),
+        VoiceCase("up", "Turn the volume up", "volume"),
+        VoiceCase("up", "Turn up the volume", "volume"),
+        VoiceCase("down", "Turn the volume down", "volume"),
+        VoiceCase("down", "Turn down the volume", "volume"),
+        VoiceCase("mute", "Mute the sound", "volume"),
+        VoiceCase("mute", "Mute the audio", "volume"),
+    ]
+
+
 def allowed_route(route: RouteResult, case: VoiceCase) -> bool:
     """Разрешает только известное действие и ожидаемую цель."""
     if route.tier != ExecutionTier.FAST_PATH:
@@ -219,12 +233,21 @@ def _create_fixture_controller(
 
 
 def run_voice_benchmark(
-    app: QApplication, output: Path, controller_type: type[GupkaCommanderApp]
+    app: QApplication,
+    output: Path,
+    controller_type: type[GupkaCommanderApp],
+    *,
+    english: bool = False,
 ) -> int:
     """Сохраняет измеренные результаты; отсутствие речи считается ошибкой."""
-    pipeline = VoicePipeline.from_settings(settings_path=get_config_path("settings.json"))
+    settings_path = get_config_path("settings.json")
+    pipeline = (
+        VoicePipeline.from_settings(settings_path=settings_path, stt_language="en")
+        if english
+        else VoicePipeline.from_settings(settings_path=settings_path)
+    )
     samples: list[dict[str, object]] = []
-    cases = corpus()
+    cases = english_corpus() if english else corpus()
     error: str | None = None
     with TemporaryDirectory(prefix="gupka-voice-acceptance-") as data:
         controller = _create_fixture_controller(app, controller_type, data)
@@ -249,6 +272,7 @@ def run_voice_benchmark(
         json.dumps(
             {
                 "source": "microphone",
+                "corpus": "english" if english else "russian",
                 "activation": "prompt_confirmation" if pipeline.push_to_talk else "vad",
                 "passed": passed,
                 "error": error,
@@ -269,8 +293,11 @@ def main() -> int:
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--english", action="store_true")
     args = parser.parse_args()
-    return run_voice_benchmark(QApplication([]), args.output, GupkaCommanderApp)
+    return run_voice_benchmark(
+        QApplication([]), args.output, GupkaCommanderApp, english=args.english
+    )
 
 
 if __name__ == "__main__":

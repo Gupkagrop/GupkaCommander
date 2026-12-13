@@ -199,6 +199,11 @@ class IntentRouter:
 
     def _is_compound_autonomous_task(self, lower_query: str) -> bool:
         """Проверяет, является ли запрос составным многошаговым заданием."""
+        if re.match(r"^(?:please\s+)?(?:open|launch|start)\b", lower_query) and re.search(
+            r"\b(?:then|and then|and (?:open|launch|start|click|type|write|close|search))\b",
+            lower_query,
+        ):
+            return True
         if lower_query.startswith("запомни"):
             return False
         if lower_query.startswith(("в окне", "внутри")):
@@ -327,6 +332,8 @@ class IntentRouter:
         """Распознавание команд изменения системной громкости."""
         lower_query = lower_query.rstrip(".!?… ")
         vol_up_patterns = (
+            r"^(?:turn (?:the )?volume up|turn up (?:the )?volume|volume up|"
+            r"increase (?:the )?volume)$",
             r"^(?:сделай\s+)?погромче$",
             r"^(?:сделай\s+)?громче$",
             r"^(?:прибавь|увеличь)\s+громкость$",
@@ -344,6 +351,8 @@ class IntentRouter:
                 )
 
         vol_down_patterns = (
+            r"^(?:turn (?:the )?volume down|turn down (?:the )?volume|volume down|"
+            r"decrease (?:the )?volume)$",
             r"^(?:сделай\s+)?потише$",
             r"^(?:сделай\s+)?тише$",
             r"^(?:убавь|уменьши)\s+громкость$",
@@ -360,7 +369,10 @@ class IntentRouter:
                     matched_rule="volume_down_pattern",
                 )
 
-        mute_pat = r"^(?:выключи|заглуши)\s+звук$|^без\s+звука$|^мут$|^mute$"
+        mute_pat = (
+            r"^(?:выключи|заглуши)\s+звук$|^без\s+звука$|^мут$"
+            r"|^mute(?: (?:the )?(?:sound|audio))?$"
+        )
         mute_match = re.search(mute_pat, lower_query)
         if mute_match:
             return RouteResult(
@@ -981,6 +993,20 @@ class IntentRouter:
 
     def _match_open_app(self, raw_query: str, lower_query: str) -> RouteResult | None:
         """Распознавание команд открытия приложений с учетом алиасов."""
+        english = re.fullmatch(
+            r"(?:please\s+)?(?:open|launch|start)\s+(?:(?:the|an?)\s+)?"
+            r"(?:application\s+|app\s+)?(notepad|calculator)[.!?… ]*",
+            lower_query,
+        )
+        if english:
+            target = english.group(1)
+            return RouteResult(
+                intent=Intent.OPEN_APP,
+                query=raw_query,
+                target=target,
+                params={"app": target, "raw_target": target},
+                matched_rule="open_app_english",
+            )
         match = re.match(
             r"^(?:пожалуйста[,]?\s+)?(?:открой|запусти|стартани)"
             r"(?:\s+(?:приложение|программу))?\s+(.+)$",

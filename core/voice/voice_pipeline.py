@@ -33,6 +33,7 @@ class _EngineConfig:
     """Параметры голосовых движков, считанные из settings.json."""
 
     stt_engine: str
+    stt_language: str
     tts_engine: str
     tts_base_url: str
     tts_lang: str
@@ -79,7 +80,9 @@ class VADDetectorProtocol(Protocol):
 class TranscriberProtocol(Protocol):
     """Протокол для распознавания речи (STT)."""
 
-    def transcribe(self, audio: np.ndarray, language: str = "ru", beam_size: int = 1) -> str: ...
+    def transcribe(
+        self, audio: np.ndarray, language: str | None = "ru", beam_size: int = 1
+    ) -> str: ...
 
 
 @runtime_checkable
@@ -135,6 +138,7 @@ class VoicePipeline:
         echo_guard: bool = False,
         echo_tail_seconds: float = 0.45,
         stt_engine: str = "faster-whisper",
+        stt_language: str = "ru",
         tts_engine: str = "piper",
         tts_base_url: str = "http://127.0.0.1:8081",
         tts_lang: str = "ru",
@@ -162,6 +166,7 @@ class VoicePipeline:
         self._echo_tail_seconds = max(0.0, echo_tail_seconds)
         self._echo_guard_until: float = 0.0
         self._stt_engine = stt_engine
+        self._stt_language = stt_language if stt_language in {"ru", "en", "auto"} else "ru"
         self._tts_engine = tts_engine
         self._tts_base_url = tts_base_url
         self._tts_lang = (tts_lang or "ru").strip() or "ru"
@@ -228,6 +233,7 @@ class VoicePipeline:
         """Создает VoicePipeline, считывая выбранные движки STT/TTS из settings.json."""
         cfg = cls._read_engine_config(settings_path)
         kwargs.setdefault("stt_engine", cfg.stt_engine)
+        kwargs.setdefault("stt_language", cfg.stt_language)
         kwargs.setdefault("tts_engine", cfg.tts_engine)
         kwargs.setdefault("tts_base_url", cfg.tts_base_url)
         kwargs.setdefault("tts_lang", cfg.tts_lang)
@@ -261,6 +267,7 @@ class VoicePipeline:
 
         path = settings_path if settings_path is not None else get_config_path("settings.json")
         stt_engine = "faster-whisper"
+        stt_language = "ru"
         tts_engine = "piper"
         tts_base_url = "http://127.0.0.1:8081"
         tts_lang = "ru"
@@ -276,6 +283,8 @@ class VoicePipeline:
                 stt_cfg = models_cfg.get("stt", {}) if isinstance(models_cfg, dict) else {}
                 if isinstance(stt_cfg, dict) and stt_cfg.get("engine"):
                     stt_engine = str(stt_cfg["engine"])
+                if isinstance(stt_cfg, dict) and stt_cfg.get("language") in {"ru", "en", "auto"}:
+                    stt_language = stt_cfg["language"]
 
                 tts_cfg = models_cfg.get("tts", {}) if isinstance(models_cfg, dict) else {}
                 if isinstance(tts_cfg, dict):
@@ -296,6 +305,7 @@ class VoicePipeline:
         threshold, silence_duration_ms = cls._read_vad_settings(audio_cfg)
         return _EngineConfig(
             stt_engine=stt_engine,
+            stt_language=stt_language,
             tts_engine=tts_engine,
             tts_base_url=tts_base_url,
             tts_lang=tts_lang,
@@ -346,7 +356,7 @@ class VoicePipeline:
     def transcriber(self) -> TranscriberProtocol:
         """Ленивая инициализация STT-движка (GigaAM v3 ONNX или Faster-Whisper)."""
         if self._transcriber is None:
-            engine = self._resolve_stt_engine()
+            engine = self._resolve_stt_engine() if self._stt_language == "ru" else "faster-whisper"
             if engine in {"gigaam", "gigaam-v3", "gigaam_v3", "gigaam-v3-onnx"}:
                 from core.voice.gigaam_transcriber import GigaAMOnnxTranscriber
 
@@ -354,7 +364,9 @@ class VoicePipeline:
             else:
                 from core.voice.transcriber import FasterWhisperTranscriber
 
-                self._transcriber = FasterWhisperTranscriber()
+                self._transcriber = FasterWhisperTranscriber(
+                    download_root=None, local_files_only=True
+                )
         return self._transcriber
 
     @property
@@ -392,7 +404,10 @@ class VoicePipeline:
         old_synth: SynthesizerProtocol | None = None
 
         with self._state_lock:
-            stt_changed = cfg.stt_engine.strip().lower() != self._stt_engine.strip().lower()
+            stt_changed = (
+                cfg.stt_engine.strip().lower() != self._stt_engine.strip().lower()
+                or cfg.stt_language != self._stt_language
+            )
             tts_changed = (
                 cfg.tts_engine.strip().lower() != self._tts_engine.strip().lower()
                 or cfg.tts_base_url != self._tts_base_url
@@ -402,6 +417,7 @@ class VoicePipeline:
             )
 
             self._stt_engine = cfg.stt_engine
+            self._stt_language = cfg.stt_language
             self._tts_engine = cfg.tts_engine
             self._tts_base_url = cfg.tts_base_url
             self._tts_lang = cfg.tts_lang
@@ -711,7 +727,11 @@ class VoicePipeline:
                 generation = self._ptt_generation
         try:
             audio_array = np.concatenate(buffer, axis=0).astype(np.float32)
-            transcription = self.transcriber.transcribe(audio_array)
+            if self._stt_language == "ru":
+                transcription = self.transcriber.transcribe(audio_array)
+            else:
+                language = None if self._stt_language == "auto" else self._stt_language
+                transcription = self.transcriber.transcribe(audio_array, language=language)
             if not self.accepts_transcription(generation):
                 return
             if self.on_tagged_transcription is not None:

@@ -376,7 +376,7 @@ class GigaAMOnnxTranscriber:
     def transcribe(
         self,
         audio: np.ndarray,
-        language: str = "ru",
+        language: str | None = "ru",
         beam_size: int = 1,
     ) -> str:
         """Распознает речь из 1D аудио-массива (16 кГц) через GigaAM ONNX или Whisper fallback."""

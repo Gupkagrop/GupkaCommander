@@ -177,7 +177,7 @@ class FasterWhisperTranscriber:
     def transcribe(
         self,
         audio: np.ndarray,
-        language: str = "ru",
+        language: str | None = "ru",
         beam_size: int = 1,
     ) -> str:
         """Транскрибация аудио-массива в текст.
@@ -223,7 +223,7 @@ class FasterWhisperTranscriber:
 
         return audio
 
-    def _run_inference(self, audio: np.ndarray, language: str, beam_size: int) -> str:
+    def _run_inference(self, audio: np.ndarray, language: str | None, beam_size: int) -> str:
         """Запуск инференса модели Whisper."""
         if self._model is None:
             return self._fallback_text

@@ -2335,6 +2335,11 @@ def parse_arguments() -> argparse.Namespace:
         "--benchmark-voice", type=Path, metavar="JSON", help="Приёмка команд через микрофон"
     )
     parser.add_argument(
+        "--benchmark-voice-english",
+        action="store_true",
+        help="Использовать английские фразы при приёмке микрофона",
+    )
+    parser.add_argument(
         "--diagnostics", type=Path, metavar="JSON", help="Записать диагностику сборки и профиля"
     )
     return parser.parse_args()
@@ -2409,7 +2414,9 @@ def main() -> int:
     if args.benchmark_voice:
         from scripts.benchmark_voice import run_voice_benchmark
 
-        return run_voice_benchmark(app, args.benchmark_voice, GupkaCommanderApp)
+        return run_voice_benchmark(
+            app, args.benchmark_voice, GupkaCommanderApp, english=args.benchmark_voice_english
+        )
     if args.diagnostics:
         from core.diagnostics import capture_diagnostics
 

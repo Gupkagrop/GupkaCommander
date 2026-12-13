@@ -716,3 +716,24 @@ def test_voice_pipeline_mute_and_audio_level() -> None:
     assert getattr(cap, "muted", False) is False
 
     pipeline.stop()
+
+@pytest.mark.parametrize(("setting", "expected"), [("en", "en"), ("auto", None)])
+def test_voice_language_routes_to_multilingual_whisper(
+    tmp_path: Path, setting: str, expected: str | None
+) -> None:
+    from unittest.mock import MagicMock
+
+    settings = tmp_path / "settings.json"
+    settings.write_text(
+        json.dumps({"models": {"stt": {"engine": "gigaam-v3", "language": setting}}}),
+        encoding="utf-8",
+    )
+    pipeline = VoicePipeline.from_settings(settings)
+    from core.voice.transcriber import FasterWhisperTranscriber
+
+    assert isinstance(pipeline.transcriber, FasterWhisperTranscriber)
+    transcriber = MagicMock()
+    transcriber.transcribe.return_value = "hello"
+    pipeline._transcriber = transcriber
+    pipeline._process_audio_buffer([np.ones(512, dtype=np.float32)])
+    assert transcriber.transcribe.call_args.kwargs["language"] == expected

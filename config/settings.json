@@ -28,6 +28,7 @@
     "stt": {
       "engine": "gigaam-v3",
       "fallback_engine": "faster-whisper",
+      "language": "ru",
       "model_size": "base",
       "device": "cpu",
       "compute_type": "int8"

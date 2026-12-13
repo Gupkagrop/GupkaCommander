@@ -189,6 +189,7 @@ def _default_settings() -> dict[str, Any]:
             "stt": {
                 "engine": "gigaam-v3",
                 "fallback_engine": "faster-whisper",
+                "language": "ru",
             },
             "tts": {
                 "engine": "piper",
@@ -435,6 +436,23 @@ class SettingsDialog(QDialog):
         )
         form.addRow("Распознавание речи (STT):", self.stt_engine_combo)
 
+        self.stt_language_combo = QComboBox(card)
+        self.stt_language_combo.setToolTip(
+            "Английский и автоопределение используют локальную модель Faster-Whisper."
+        )
+        _populate_combo(
+            self.stt_language_combo,
+            (("Русский", "ru"), ("Английский", "en"), ("Авто (русский / английский)", "auto")),
+            str(stt_cfg.get("language", "ru")),
+        )
+        self.stt_engine_combo.setEnabled(_combo_value(self.stt_language_combo, "ru") == "ru")
+        self.stt_language_combo.currentIndexChanged.connect(
+            lambda _index: self.stt_engine_combo.setEnabled(
+                _combo_value(self.stt_language_combo, "ru") == "ru"
+            )
+        )
+        form.addRow("Язык речи:", self.stt_language_combo)
+
         tts_cfg = self._data["models"]["tts"]
         self.tts_engine_combo = QComboBox(card)
         _populate_combo(
@@ -574,6 +592,7 @@ class SettingsDialog(QDialog):
         self._data["ui"]["backdrop"] = _combo_value(self.backdrop_combo, "acrylic")
 
         self._data["models"]["stt"]["engine"] = _combo_value(self.stt_engine_combo, "gigaam-v3")
+        self._data["models"]["stt"]["language"] = _combo_value(self.stt_language_combo, "ru")
         tts_cfg = self._data["models"]["tts"]
         tts_engine = _combo_value(self.tts_engine_combo, "piper")
         if tts_engine != tts_cfg.get("engine"):
