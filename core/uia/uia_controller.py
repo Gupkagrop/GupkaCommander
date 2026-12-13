@@ -172,6 +172,30 @@ class UIAutomationManager:
             logger.debug("Ошибка получения паттерна %d: %s", pattern_id, exc)
             return None
 
+    def has_full_text_selection(self, expected_window: int) -> bool:
+        """Проверяет границы выделения и непустой диапазон без хранения текста."""
+        try:
+            if not expected_window or win32gui.GetForegroundWindow() != expected_window:
+                return False
+            focus = self._auto.GetFocusedControl()
+            _, process = win32process.GetWindowThreadProcessId(expected_window)
+            if focus is None or focus.IsPassword or focus.ProcessId != process:
+                return False
+            pattern = self._get_pattern(focus, auto.PatternId.TextPattern)
+            if pattern is None:
+                return False
+            ranges = pattern.GetSelection()
+            if len(ranges) != 1 or not ranges[0].Compare(pattern.DocumentRange):
+                return False
+            selected = ranges[0].textRange
+            endpoints = auto.TextPatternRangeEndpoint
+            # Обёртка uiautomation не преобразует второй аргумент в COM-диапазон.
+            length = int(selected.CompareEndpoints(endpoints.Start, selected, endpoints.End))
+            return length < 0 and win32gui.GetForegroundWindow() == expected_window
+        except Exception as exc:
+            logger.debug("Не удалось проверить выделение UIA: %s", exc)
+            return False
+
     def _walk_control_safe(self, parent: Any, max_depth: int) -> Iterator[tuple[Any, int]]:
         """Безопасный обход дерева элементов с ограничением глубины и перехватом ошибок."""
         if hasattr(self._auto, "WalkControl"):

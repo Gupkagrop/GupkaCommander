@@ -14,12 +14,43 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 from core.failsafe import FailSafeMonitor
 from core.uia.uia_controller import CONTROL_TYPE_MAP, UIAutomationManager, verify_text_entry
+
+
+def test_full_text_selection_checks_the_active_field_and_range() -> None:
+    automation = MagicMock()
+    focus = automation.GetFocusedControl.return_value
+    focus.IsPassword = False
+    focus.ProcessId = 7
+    pattern = focus.GetPattern.return_value
+    selected = MagicMock()
+    pattern.GetSelection.return_value = [selected]
+    selected.Compare.return_value = True
+    selected.textRange.CompareEndpoints.return_value = -1
+    manager = UIAutomationManager(auto_module=automation)
+    with (
+        patch("core.uia.uia_controller.win32gui.GetForegroundWindow", return_value=11),
+        patch("core.uia.uia_controller.win32process.GetWindowThreadProcessId", return_value=(2, 7)),
+    ):
+        assert manager.has_full_text_selection(11)
+        selected.Compare.assert_called_once_with(pattern.DocumentRange)
+        selected.GetText.assert_not_called()
+        selected.textRange.CompareEndpoints.assert_called_once_with(0, selected.textRange, 1)
+        selected.textRange.CompareEndpoints.return_value = 0
+        assert not manager.has_full_text_selection(11)
+        selected.textRange.CompareEndpoints.return_value = -1
+        selected.Compare.return_value = False
+        assert not manager.has_full_text_selection(11)
+        assert not manager.has_full_text_selection(42)
+        focus.IsPassword = True
+        selected.Compare.reset_mock()
+        assert not manager.has_full_text_selection(11)
+        selected.Compare.assert_not_called()
 
 
 def test_text_confirmation_accepts_a_late_observed_value() -> None:

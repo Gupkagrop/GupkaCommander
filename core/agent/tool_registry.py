@@ -16,6 +16,8 @@ import time
 from collections.abc import Callable
 from typing import Any, Literal
 
+import win32gui  # type: ignore[import-untyped]
+
 from core.agent.goal_verification import GoalEvidence, verify_app_window
 from core.app_finder import AppFinder
 from core.browser.cdp_bridge import BrowserCDPBridge
@@ -830,12 +832,24 @@ class ToolRegistry:
         presses = max(1, int(params.get("presses", 1)))
         if not key:
             return self._result("press_key", False, "Не указана клавиша.")
-        if "+" in key:
-            parts = [part.strip().lower() for part in key.split("+") if part.strip()]
+        is_hotkey = "+" in key
+        parts = [part.strip().lower() for part in key.split("+") if part.strip()]
+        check_selection = parts == ["ctrl", "a"] and self.uia_manager is not None
+        expected_window = win32gui.GetForegroundWindow() if check_selection else 0
+        if is_hotkey:
             self.vision_agent.hotkey(*parts)
         else:
             self.vision_agent.press_key(key.lower(), presses=presses)
-        return self._result("press_key", True, f"Нажата клавиша '{key}'.")
+        result = self._result("press_key", True, f"Нажата клавиша '{key}'.")
+        if (
+            check_selection
+            and self.uia_manager is not None
+            and self.uia_manager.has_full_text_selection(expected_window)
+        ):
+            return dataclasses.replace(
+                result, evidence=GoalEvidence("uia", "Выделен весь текст активного поля.")
+            )
+        return result
 
     def _tool_scroll_screen(self, params: dict[str, Any]) -> ToolExecutionResult:
         if self.vision_agent is None:
