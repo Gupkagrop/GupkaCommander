@@ -42,7 +42,7 @@ def capture_diagnostics() -> dict[str, object]:
         "model": str(model) if model else None,
         "configured_model_source": configured.source if configured else "bundled",
         "external_model": (
-            configured.model if configured and configured.source == "ollama" else None
+            configured.model if configured and configured.source != "bundled" else None
         ),
         "projector": str(projector) if projector else None,
         "available_backends": {name: str(binary) for name, binary in manager.model_backends()},

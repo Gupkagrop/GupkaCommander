@@ -51,7 +51,13 @@ from core.consent import (
 from core.failsafe import FailSafeMonitor, get_failsafe_monitor
 from core.memory import MemoryManager
 from core.os_controller import DangerousCommandError, OSController, ShellExecutor, WindowIdentity
-from core.paths import get_config_path, get_database_path, get_icon_path, get_logs_dir
+from core.paths import (
+    get_config_path,
+    get_data_root,
+    get_database_path,
+    get_icon_path,
+    get_logs_dir,
+)
 from core.routing.intent_router import ExecutionTier, Intent, IntentRouter, RouteResult
 from core.routing.jev import suggest_application
 from core.task_trace import TaskTrace
@@ -235,9 +241,9 @@ class GupkaCommanderApp(QObject):
         self.os_controller = os_controller or OSController()
         self.intent_router = intent_router or IntentRouter()
         if llm_client is None:
-            self.llm_client, self._uses_ollama = self._configured_llm_client(self.intent_router)
+            self.llm_client, self._model_source = self._configured_llm_client(self.intent_router)
         else:
-            self.llm_client, self._uses_ollama = llm_client, False
+            self.llm_client, self._model_source = llm_client, "bundled"
         self.vision_agent = vision_agent or VisionAgent()
         self.uia_manager = uia_manager or UIAutomationManager()
         self.failsafe_monitor = failsafe_monitor or get_failsafe_monitor()
@@ -250,7 +256,7 @@ class GupkaCommanderApp(QObject):
             if enable_llm_autostart
             and llama_manager is None
             and llm_client is None
-            and not self._uses_ollama
+            and self._model_source == "bundled"
             and self.llm_client.api_base == "http://127.0.0.1:8080/v1"
             else None
         )
@@ -355,6 +361,7 @@ class GupkaCommanderApp(QObject):
                 som_annotator=self.som_annotator,
                 failsafe_monitor=self.failsafe_monitor,
                 checkpoint_store=self._checkpoint_store,
+                include_memory_context=self._model_source != "openrouter",
             )
         except Exception as exc:
             logger.warning("Не удалось инициализировать ReActEngine: %s", exc)
@@ -362,14 +369,14 @@ class GupkaCommanderApp(QObject):
         return self.react_engine
 
     @staticmethod
-    def _configured_llm_client(router: IntentRouter) -> tuple[LocalLLMClient, bool]:
+    def _configured_llm_client(router: IntentRouter) -> tuple[LocalLLMClient, str]:
         """Создаёт клиент, выбранный в профиле при запуске приложения."""
         try:
             path = get_config_path("settings.json")
             settings = parse_local_model_settings(json.loads(path.read_text(encoding="utf-8")))
         except (OSError, ValueError) as exc:
             logger.warning("Не удалось прочитать настройки текстовой модели: %s", exc)
-            return LocalLLMClient(router=router), False
+            return LocalLLMClient(router=router), "bundled"
         if settings.source == "ollama":
             client = LocalLLMClient(
                 api_base=settings.api_base,
@@ -378,8 +385,36 @@ class GupkaCommanderApp(QObject):
                 dialect="ollama",
                 supports_images=settings.supports_images,
             )
-            return client, True
-        return LocalLLMClient(router=router), False
+            return client, "ollama"
+        if settings.source == "openrouter":
+            client = LocalLLMClient(
+                model_name=settings.model,
+                router=router,
+                dialect="openrouter",
+                api_key=GupkaCommanderApp._openrouter_key(),
+                supports_images=settings.supports_images,
+            )
+            return client, "openrouter"
+        return LocalLLMClient(router=router), "bundled"
+
+    @staticmethod
+    def _openrouter_key() -> str:
+        """Читает ключ из среды или отдельного файла профиля."""
+        key = os.getenv("OPENROUTER_API_KEY", "").strip()
+        if key:
+            return key
+        try:
+            lines = (get_data_root() / ".env").read_text(encoding="utf-8-sig").splitlines()
+        except (OSError, UnicodeError):
+            return ""
+        for line in lines:
+            name, _, value = line.partition("=")
+            if name.strip() == "OPENROUTER_API_KEY":
+                value = value.strip()
+                if len(value) >= 2 and value[0] in "\"'" and value[0] == value[-1]:
+                    return value[1:-1].strip()
+                return value
+        return ""
 
     @staticmethod
     def _load_ui_settings() -> dict[str, Any]:
@@ -1107,8 +1142,8 @@ class GupkaCommanderApp(QObject):
 
     def _offline_casual_chat_reply(self, text: str) -> str:
         """Безопасный ответ для CASUAL_CHAT при оффлайн LLM без запуска поиска в браузере."""
-        if self._uses_ollama:
-            return "Ollama недоступна. Проверьте запуск сервера и модель в настройках."
+        if self._model_source != "bundled":
+            return self._external_model_unavailable()
         fallback_engine = getattr(self.llm_client, "fallback_engine", None)
         if fallback_engine is not None and hasattr(fallback_engine, "respond"):
             try:
@@ -1130,11 +1165,20 @@ class GupkaCommanderApp(QObject):
             "Подожди пару секунд или проверь «Модели и зависимости»."
         )
 
+    def _external_model_unavailable(self) -> str:
+        if self._model_source == "openrouter":
+            return "OpenRouter недоступен. Проверьте подключение, API-ключ и имя модели."
+        return "Ollama недоступна. Проверьте запуск сервера и модель в настройках."
+
     def _handle_casual_chat(self, text: str) -> str:
         """Чистый диалог с многоходовой историей без планирования инструментов."""
         if not self._ensure_model_ready():
             return self._offline_casual_chat_reply(text)
-        raw_history = self.memory_manager.build_chat_messages(limit=8)
+        raw_history = (
+            []
+            if self._model_source == "openrouter"
+            else self.memory_manager.build_chat_messages(limit=8)
+        )
         history: list[dict[str, str]] | None = None
         if isinstance(raw_history, list):
             if (
@@ -1194,8 +1238,8 @@ class GupkaCommanderApp(QObject):
         if engine is None or (not is_driver_check(text) and not self._ensure_model_ready()):
             if resume_id is not None:
                 return "Продолжение отложено. Локальная модель пока недоступна."
-            if self._uses_ollama:
-                return "Ollama недоступна. Проверьте запуск сервера и модель в настройках."
+            if self._model_source != "bundled":
+                return self._external_model_unavailable()
             return self._handle_ai_cognitive(text)
 
         self._agent_step_cards.clear()
@@ -1741,7 +1785,11 @@ class GupkaCommanderApp(QObject):
         audio_queued = False
         tokens: list[str] = []
         try:
-            raw_ctx = self.memory_manager.format_system_prompt_context()
+            raw_ctx = (
+                ""
+                if self._model_source == "openrouter"
+                else self.memory_manager.format_system_prompt_context()
+            )
             memory_ctx = raw_ctx if isinstance(raw_ctx, str) else ""
             stream_kwargs: dict[str, Any] = {}
             if history and self._accepts_kwarg(self.llm_client.generate_response_stream, "history"):
@@ -1788,6 +1836,8 @@ class GupkaCommanderApp(QObject):
                 sentence_queue.put(tail)
 
             full_text = "".join(tokens).strip()
+            if not full_text and self._model_source == "openrouter":
+                return self._external_model_unavailable()
             if not full_text:
                 fb_engine = getattr(self.llm_client, "fallback_engine", None)
                 if fb_engine is not None and hasattr(fb_engine, "respond"):
@@ -1811,7 +1861,11 @@ class GupkaCommanderApp(QObject):
     def _handle_ai_cognitive(self, text: str) -> str:
         """Обработка свободного запроса через локальную модель LLM (планирование/ответ)."""
         if self.llm_client.is_healthy():
-            memory_ctx = self.memory_manager.format_system_prompt_context()
+            memory_ctx = (
+                ""
+                if self._model_source == "openrouter"
+                else self.memory_manager.format_system_prompt_context()
+            )
             if memory_ctx:
                 base_planner = (
                     "Ты голосовой ассистент и планировщик действий ОС Windows. "
@@ -1829,6 +1883,8 @@ class GupkaCommanderApp(QObject):
                 return self._execute_planned_actions(actions, goal=text)
             return self._stream_cognitive_response(text)
 
+        if self._model_source != "bundled":
+            return self._external_model_unavailable()
         lower = text.strip().lower()
         if any(w in lower for w in ("привет", "здравствуй", "добрый день")):
             return self._stream_cognitive_response(text)
@@ -2192,7 +2248,7 @@ class GupkaCommanderApp(QObject):
 
     def _start_llama_servers(self) -> None:
         """Запускает VLM (:8080) и Qwen3-TTS (:8081) под контролем VRAMBudgetGuard."""
-        if self._uses_ollama:
+        if self._model_source != "bundled":
             if self.enable_voice:
                 threading.Thread(target=self.llama_manager.start_tts, daemon=True).start()
             return

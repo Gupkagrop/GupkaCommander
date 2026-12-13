@@ -9,7 +9,10 @@
 
 from __future__ import annotations
 
+import http.client
 import json
+import socket
+import threading
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -499,3 +502,72 @@ def test_ollama_health_disables_redirects_and_environment_proxy() -> None:
     assert session.trust_env is False
     assert not client.is_healthy()
     assert session.get.call_args.kwargs["allow_redirects"] is False
+
+
+def test_openrouter_request_safety_and_tool_failure() -> None:
+    session = MagicMock(spec=requests.Session)
+    session.headers = {}
+    client = LocalLLMClient(
+        session=session, dialect="openrouter", api_key="fixture-key",
+        model_name="vendor/model", supports_images=False,
+    )
+    response = MagicMock(status_code=200)
+    response.json.return_value = {"choices": []}
+    session.post.return_value = response
+    assert client.plan_actions("прочитай окно", image_b64="private") == []
+    kwargs = session.post.call_args.kwargs
+    assert session.post.call_args.args[0] == "https://openrouter.ai/api/v1/chat/completions"
+    assert kwargs["allow_redirects"] is False
+    assert kwargs["json"]["model"] == "vendor/model"
+    assert "private" not in str(kwargs["json"])
+    assert "chat_template_kwargs" not in kwargs["json"]
+    assert session.headers["Authorization"] == "Bearer fixture-key"
+    with pytest.raises(InterruptedError):
+        client.plan_actions("окно", cancelled=lambda: True)
+
+
+def test_openrouter_health_requires_authenticated_endpoint() -> None:
+    session = MagicMock(spec=requests.Session)
+    session.headers = {}
+    client = LocalLLMClient(session=session, dialect="openrouter", api_key="fixture-key")
+    session.get.return_value.status_code = 401
+    assert not client.is_healthy()
+    assert session.get.call_args.args[0] == "https://openrouter.ai/api/v1/key"
+    assert session.get.call_args.kwargs["allow_redirects"] is False
+
+
+def test_openrouter_cancels_wait_for_first_response() -> None:
+    aborted = threading.Event()
+    connection, peer = socket.socketpair()
+    client = LocalLLMClient(dialect="openrouter", api_key="fixture-key", timeout_seconds=1.0)
+    try:
+        with patch("core.brain.local_http.http.client.HTTPSConnection") as tls:
+            tls.return_value.sock = connection
+
+            def wait_for_response() -> None:
+                aborted.set()
+                assert connection.recv(1) == b""
+                raise http.client.RemoteDisconnected()
+
+            tls.return_value.getresponse.side_effect = wait_for_response
+            with pytest.raises(InterruptedError):
+                client.plan_actions("прочитай окно", cancelled=aborted.is_set)
+            tls.assert_called_once_with("openrouter.ai", timeout=1.0)
+            sent_headers = tls.return_value.request.call_args.kwargs["headers"]
+            assert sent_headers["Authorization"] == "Bearer fixture-key"
+    finally:
+        connection.close()
+        peer.close()
+
+
+def test_openrouter_missing_key_never_calls_network() -> None:
+    session = MagicMock(spec=requests.Session)
+    session.headers = {}
+    client = LocalLLMClient(session=session, dialect="openrouter", supports_images=True)
+    assert not client.is_healthy()
+    assert client.plan_actions("открой блокнот") == []
+    assert "ключ" in client.generate_response("привет")
+    assert "ключ" in "".join(client.generate_response_stream("привет"))
+    assert not client.transcribe_visible_text("test", cancelled=lambda: False, deadline=9999999999)
+    session.get.assert_not_called()
+    session.post.assert_not_called()

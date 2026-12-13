@@ -46,3 +46,16 @@ def test_ollama_requires_model() -> None:
 def test_malformed_settings_produce_a_validation_error(settings: object) -> None:
     with pytest.raises(ValueError):
         parse_local_model_settings(settings)
+
+
+def test_openrouter_uses_separate_model_and_explicit_image_permission() -> None:
+    llm = {"source": "openrouter", "model": "local:1", "openrouter_model": "provider/model"}
+    settings = parse_local_model_settings({"models": {"llm": llm}})
+    assert settings.model == "provider/model"
+    assert settings.api_base == "https://openrouter.ai/api/v1"
+    assert not settings.supports_images
+    llm["openrouter_supports_images"] = True
+    assert parse_local_model_settings({"models": {"llm": llm}}).supports_images
+    llm["openrouter_model"] = ""
+    with pytest.raises(ValueError):
+        parse_local_model_settings({"models": {"llm": llm}})

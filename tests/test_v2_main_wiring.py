@@ -100,8 +100,8 @@ def test_ollama_profile_selects_external_client_and_skips_bundled_autostart(
         json.dumps({"models": {"llm": {"source": "ollama", "model": "qwen3:4b"}}}),
         encoding="utf-8",
     )
-    client, uses_ollama = GupkaCommanderApp._configured_llm_client(IntentRouter())
-    assert uses_ollama
+    client, source = GupkaCommanderApp._configured_llm_client(IntentRouter())
+    assert source == "ollama"
     assert client.api_base == "http://127.0.0.1:11434/v1"
     assert client.model_name == "qwen3:4b"
 
@@ -118,6 +118,31 @@ def test_ollama_profile_selects_external_client_and_skips_bundled_autostart(
                 assert "Ollama недоступна" in app._handle_casual_chat("Привет")
         finally:
             app.shutdown()
+
+
+def test_openrouter_uses_profile_key_without_loading_saved_chat(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GUPKA_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    (tmp_path / ".env").write_text('OPENROUTER_API_KEY="test-key"\n', encoding="utf-8")
+    assert GupkaCommanderApp._openrouter_key() == "test-key"
+    monkeypatch.setenv("OPENROUTER_API_KEY", "environment-key")
+    assert GupkaCommanderApp._openrouter_key() == "environment-key"
+
+    app, _, llm, _, memory = _build_app(qapp, tmp_path)
+    app._model_source = "openrouter"
+    llm.is_healthy.return_value = True
+    try:
+        with (
+            patch.object(memory, "build_chat_messages") as history,
+            patch.object(app, "_stream_cognitive_response", return_value="Ответ") as stream,
+        ):
+            assert app._handle_casual_chat("Привет") == "Ответ"
+            history.assert_not_called()
+            stream.assert_called_once_with("Привет", history=None)
+    finally:
+        app.shutdown()
 
 
 def test_casual_chat_uses_history_without_plan_actions(qapp: QApplication, tmp_path: Path) -> None:

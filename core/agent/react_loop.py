@@ -228,11 +228,13 @@ class ReActEngine:
         on_step_event: Callable[[AgentStepEvent], None] | None = None,
         budget_seconds: float = _DEFAULT_BUDGET_SECONDS,
         checkpoint_store: CheckpointStore | None = None,
+        include_memory_context: bool = True,
     ) -> None:
         """Инициализация ReAct-движка."""
         self.llm_client = llm_client
         self.tool_registry = tool_registry
         self.memory_manager = memory_manager or tool_registry.memory_manager
+        self.include_memory_context = include_memory_context
         self.monitor_manager = monitor_manager or tool_registry.monitor_manager
         self.browser_bridge = browser_bridge or tool_registry.browser_bridge
         self.uia_manager = uia_manager or tool_registry.uia_manager
@@ -502,7 +504,7 @@ class ReActEngine:
 
     def _build_system_prompt(self, goal: str) -> str:
         """Формирует системный промпт планировщика с фактами, заметками и прошлым опытом."""
-        if self.memory_manager is None:
+        if self.memory_manager is None or not self.include_memory_context:
             return _BASE_REACT_SYSTEM_PROMPT
         try:
             planner_ctx = self.memory_manager.build_planner_context(goal, episode_limit=3)

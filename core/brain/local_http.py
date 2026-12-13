@@ -1,4 +1,4 @@
-"""HTTP к локальной модели с прерыванием ожидания и генерации."""
+"""Транспорт моделей с прерыванием ожидания и генерации."""
 
 from __future__ import annotations
 
@@ -50,22 +50,38 @@ def _monitor_socket(
 
 
 @contextmanager
-def post_local(
+def post_cancellable(
     url: str,
     payload: dict[str, Any],
     timeout: float,
     cancelled: Callable[[], bool] | None,
     deadline: float | None,
+    *,
+    openrouter_key: str = "",
 ) -> Iterator[http.client.HTTPResponse]:
     """Закрывает сокет при отмене, даже если сервер ещё готовит первый токен."""
     check_request(cancelled, deadline)
     target = urlsplit(url)
-    conn = http.client.HTTPConnection(target.hostname or "", target.port, timeout=timeout)
+    headers = {"Content-Type": "application/json", "Connection": "close"}
+    conn: http.client.HTTPConnection
+    if openrouter_key:
+        if target.scheme != "https" or target.netloc != "openrouter.ai":
+            raise ValueError("Облачный ключ разрешён только для HTTPS OpenRouter.")
+        connect_timeout = min(timeout, 5.0)
+        if deadline is not None:
+            connect_timeout = min(connect_timeout, max(0.001, deadline - time.monotonic()))
+        conn = http.client.HTTPSConnection("openrouter.ai", timeout=connect_timeout)
+        headers["Authorization"] = f"Bearer {openrouter_key}"
+    else:
+        conn = http.client.HTTPConnection(target.hostname or "", target.port, timeout=timeout)
     done = threading.Event()
     watcher: threading.Thread | None = None
     try:
         conn.connect()
         assert conn.sock is not None
+        check_request(cancelled, deadline)
+        if openrouter_key:
+            conn.sock.settimeout(timeout)
         watcher = threading.Thread(
             target=_monitor_socket, args=(conn.sock, done, cancelled, deadline), daemon=True
         )
@@ -73,7 +89,7 @@ def post_local(
         path = target.path + (f"?{target.query}" if target.query else "")
         conn.request(
             "POST", path, body=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json", "Connection": "close"},
+            headers=headers,
         )
         with conn.getresponse() as response:
             yield response

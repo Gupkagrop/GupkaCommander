@@ -520,7 +520,7 @@ class SettingsDialog(QDialog):
         self.llm_source_combo = QComboBox(card)
         _populate_combo(
             self.llm_source_combo,
-            (("Встроенная", "bundled"), ("Ollama", "ollama")),
+            (("Встроенная", "bundled"), ("Ollama", "ollama"), ("OpenRouter", "openrouter")),
             str(llm_cfg.get("source", "bundled")),
         )
         self.llm_api_input = QLineEdit(
@@ -534,6 +534,19 @@ class SettingsDialog(QDialog):
         self.llm_images_cb = QCheckBox("Модель поддерживает изображения", card)
         self.llm_images_cb.setChecked(llm_cfg.get("supports_images") is True)
         source_form.addRow("", self.llm_images_cb)
+        self.cloud_model_input = QLineEdit(str(llm_cfg.get("openrouter_model", "")), card)
+        self.cloud_model_input.setPlaceholderText("Например, openai/gpt-4o-mini")
+        source_form.addRow("Модель OpenRouter:", self.cloud_model_input)
+        self.cloud_images_cb = QCheckBox("Разрешить передачу снимков экрана в OpenRouter", card)
+        self.cloud_images_cb.setChecked(llm_cfg.get("openrouter_supports_images") is True)
+        source_form.addRow("", self.cloud_images_cb)
+        cloud_hint = QLabel(
+            "OpenRouter получает текст задачи и данные интерфейса. "
+            "Ключ OPENROUTER_API_KEY задаётся в окружении или .env каталога данных.",
+            card,
+        )
+        cloud_hint.setWordWrap(True)
+        source_form.addRow("", cloud_hint)
         layout.addLayout(source_form)
         hint = QLabel("Источник модели применяется после перезапуска.", card)
         hint.setObjectName("hintLabel")
@@ -558,7 +571,10 @@ class SettingsDialog(QDialog):
             self.llm_api_input.setEnabled(external)
             self.llm_model_input.setEnabled(external)
             self.llm_images_cb.setEnabled(external)
-            self.llm_autostart_cb.setEnabled(not external)
+            cloud = _combo_value(self.llm_source_combo, "bundled") == "openrouter"
+            self.cloud_model_input.setEnabled(cloud)
+            self.cloud_images_cb.setEnabled(cloud)
+            self.llm_autostart_cb.setEnabled(not external and not cloud)
 
         self.llm_source_combo.currentIndexChanged.connect(update_source)
         update_source()
@@ -642,6 +658,8 @@ class SettingsDialog(QDialog):
         llm_cfg["api_base"] = self.llm_api_input.text().strip()
         llm_cfg["model"] = self.llm_model_input.text().strip()
         llm_cfg["supports_images"] = self.llm_images_cb.isChecked()
+        llm_cfg["openrouter_model"] = self.cloud_model_input.text().strip()
+        llm_cfg["openrouter_supports_images"] = self.cloud_images_cb.isChecked()
         parse_local_model_settings(self._data)
         llm_cfg["jev_routing"] = self.jev_routing_cb.isChecked()
         llm_cfg["autostart"] = bool(self.llm_autostart_cb.isChecked())

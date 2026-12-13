@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-from core.brain.local_http import check_request, is_loopback_http, post_local
+from core.brain.local_http import check_request, is_loopback_http, post_cancellable
 from core.routing.intent_router import Intent, IntentRouter, RouteResult
 
 logger = logging.getLogger(__name__)
@@ -708,8 +708,9 @@ class LocalLLMClient:
         router: IntentRouter | None = None,
         session: requests.Session | None = None,
         enable_thinking: bool = False,
-        dialect: Literal["llama", "ollama"] = "llama",
+        dialect: Literal["llama", "ollama", "openrouter"] = "llama",
         supports_images: bool = True,
+        api_key: str = "",
     ) -> None:
         """Инициализация клиента локального LLM.
 
@@ -721,12 +722,14 @@ class LocalLLMClient:
             session: Сессия requests (создается новая при отсутствии).
             enable_thinking: Разрешать ли модели режим внутренних рассуждений.
         """
-        if dialect not in {"llama", "ollama"}:
+        if dialect not in {"llama", "ollama", "openrouter"}:
             raise ValueError("Неизвестный формат локального LLM.")
         self.dialect = dialect
         self.supports_images = supports_images
         env_base = os.getenv("LOCAL_LLM_API_BASE", "http://127.0.0.1:8080/v1")
         selected_base = api_base if api_base is not None else env_base
+        if dialect == "openrouter":
+            selected_base = "https://openrouter.ai/api/v1"
         env_model = os.getenv("LOCAL_LLM_MODEL", DEFAULT_MODEL_NAME)
         if dialect == "ollama":
             parsed_base = urlsplit(selected_base)
@@ -742,9 +745,14 @@ class LocalLLMClient:
         self.model_name: str = model_name if model_name is not None else env_model
         self.timeout_seconds: float = timeout_seconds
         self.session: requests.Session = session or requests.Session()
-        if self.dialect == "ollama":
+        self._api_key = api_key.strip() if dialect == "openrouter" else ""
+        if self._api_key:
+            self.session.headers.update({"Authorization": f"Bearer {self._api_key}"})
+        if self.dialect in {"ollama", "openrouter"}:
             self.session.trust_env = False
-        self._direct_transport = session is None and is_loopback_http(self.api_base)
+        self._direct_transport = session is None and (
+            is_loopback_http(self.api_base) or dialect == "openrouter"
+        )
         self.router: IntentRouter = router or IntentRouter()
         self.fallback_engine: FallbackRuleEngine = FallbackRuleEngine(router=self.router)
         self.tools: list[dict[str, Any]] = SYSTEM_TOOLS
@@ -752,9 +760,14 @@ class LocalLLMClient:
 
     def is_healthy(self) -> bool:
         """Проверка доступности локального инференс-сервера."""
+        if self.dialect == "openrouter" and not self._api_key:
+            return False
         try:
-            url = f"{self.api_base}/models"
-            kwargs: dict[str, Any] = {"allow_redirects": False} if self.dialect == "ollama" else {}
+            endpoint = "key" if self.dialect == "openrouter" else "models"
+            url = f"{self.api_base}/{endpoint}"
+            kwargs: dict[str, Any] = (
+                {"allow_redirects": False} if self.dialect != "llama" else {}
+            )
             resp = self.session.get(url, timeout=min(1.5, self.timeout_seconds), **kwargs)
             if resp.status_code != 200:
                 return False
@@ -805,6 +818,8 @@ class LocalLLMClient:
 
         При недоступности сервера переключается на FallbackRuleEngine.
         """
+        if self.dialect == "openrouter" and not self._api_key:
+            return "OpenRouter недоступен. Проверьте API-ключ."
         sys_prompt = system_prompt or DEFAULT_CHAT_SYSTEM_PROMPT
         url = f"{self.api_base}/chat/completions"
         payload: dict[str, Any] = {
@@ -820,7 +835,7 @@ class LocalLLMClient:
                 url,
                 json=payload,
                 timeout=self.timeout_seconds,
-                allow_redirects=self.dialect != "ollama",
+                allow_redirects=self.dialect == "llama",
             )
             if resp.status_code == 200:
                 data: dict[str, Any] = resp.json()
@@ -832,15 +847,20 @@ class LocalLLMClient:
                         if cleaned:
                             return cleaned
         except requests.RequestException as err:
-            logger.warning("Локальный LLM недоступен (%s). Переключение на fallback.", err)
+            if self.dialect == "openrouter":
+                logger.warning("OpenRouter недоступен.")
+            else:
+                logger.warning("Локальный LLM недоступен (%s). Переключение на fallback.", err)
 
+        if self.dialect == "openrouter":
+            return "OpenRouter недоступен. Проверьте подключение и модель."
         return self.fallback_engine.respond(prompt)
 
     def transcribe_visible_text(
         self, image_b64: str, *, cancelled: Callable[[], bool], deadline: float
     ) -> str:
         """Переписывает текст кадра отдельным запросом без истории и инструментов."""
-        if not self.supports_images:
+        if not self.supports_images or (self.dialect == "openrouter" and not self._api_key):
             return ""
         content = [
             {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image_b64}"}},
@@ -944,6 +964,9 @@ class LocalLLMClient:
         Yields:
             str: Текстовые токены ответа по мере их генерации.
         """
+        if self.dialect == "openrouter" and not self._api_key:
+            yield "OpenRouter недоступен. Проверьте API-ключ."
+            return
         clean_text = user_text.strip()
         if not clean_text:
             return
@@ -970,12 +993,21 @@ class LocalLLMClient:
         except (InterruptedError, TimeoutError):
             raise
         except requests.RequestException as err:
-            logger.warning("Ошибка потокового LLM запроса (%s). Запуск fallback.", err)
+            if self.dialect == "openrouter":
+                logger.warning("Ошибка потокового запроса к OpenRouter.")
+            else:
+                logger.warning("Ошибка потокового LLM запроса (%s). Запуск fallback.", err)
         except Exception as exc:
-            logger.warning("Сбой потокового ответа LLM (%s). Запуск fallback.", exc)
+            if self.dialect == "openrouter":
+                logger.warning("Сбой потокового ответа OpenRouter.")
+            else:
+                logger.warning("Сбой потокового ответа LLM (%s). Запуск fallback.", exc)
 
         if not streamed:
             check_request(cancelled, deadline)
+            if self.dialect == "openrouter":
+                yield "OpenRouter недоступен. Проверьте подключение и модель."
+                return
             yield from self._fallback_stream(clean_text)
 
     def _completion_stream(
@@ -987,7 +1019,10 @@ class LocalLLMClient:
     ) -> Iterator[str]:
         check_request(cancelled, deadline)
         if self._direct_transport and (cancelled is not None or deadline is not None):
-            with post_local(url, payload, self.timeout_seconds, cancelled, deadline) as local:
+            with post_cancellable(
+                url, payload, self.timeout_seconds, cancelled, deadline,
+                openrouter_key=self._api_key,
+            ) as local:
                 if local.status == 200:
                     lines = iter(local.readline, b"")
                     yield from self._parse_sse_stream(lines)
@@ -997,7 +1032,7 @@ class LocalLLMClient:
             json=payload,
             timeout=self.timeout_seconds,
             stream=True,
-            allow_redirects=self.dialect != "ollama",
+            allow_redirects=self.dialect == "llama",
         )
         try:
             if response.status_code == 200:
@@ -1020,6 +1055,8 @@ class LocalLLMClient:
 
         При недоступности сервера переключается на FallbackRuleEngine.
         """
+        if self.dialect == "openrouter" and not self._api_key:
+            return []
         url = f"{self.api_base}/chat/completions"
         user_content: Any
         if image_b64 is not None and self.supports_images:
@@ -1072,14 +1109,19 @@ class LocalLLMClient:
             check_request(cancelled, deadline)
             if parsed is not None:
                 actions = self._parse_tool_calls_from_response(parsed)
-                if self.dialect == "ollama":
+                if self.dialect in {"ollama", "openrouter"}:
                     allowed = {tool["function"]["name"] for tool in tools}
                     return [action for action in actions if action["tool"] in allowed]
                 if actions:
                     return actions
         except requests.RequestException as err:
-            logger.warning("Ошибка планирования через LLM (%s). Переключение на fallback.", err)
+            if self.dialect == "openrouter":
+                logger.warning("Ошибка планирования через OpenRouter.")
+            else:
+                logger.warning("Ошибка планирования через LLM (%s). Переключение на fallback.", err)
 
+        if self.dialect == "openrouter":
+            return []
         return self.fallback_engine.plan(prompt)
 
     def _completion_json(
@@ -1091,7 +1133,10 @@ class LocalLLMClient:
     ) -> dict[str, Any] | None:
         check_request(cancelled, deadline)
         if self._direct_transport and (cancelled is not None or deadline is not None):
-            with post_local(url, payload, self.timeout_seconds, cancelled, deadline) as local:
+            with post_cancellable(
+                url, payload, self.timeout_seconds, cancelled, deadline,
+                openrouter_key=self._api_key,
+            ) as local:
                 raw = local.read() if local.status == 200 else b""
                 check_request(cancelled, deadline)
                 try:
@@ -1103,7 +1148,7 @@ class LocalLLMClient:
                 url,
                 json=payload,
                 timeout=self.timeout_seconds,
-                allow_redirects=self.dialect != "ollama",
+                allow_redirects=self.dialect == "llama",
             )
             data = response.json() if response.status_code == 200 else None
         return data if isinstance(data, dict) else None

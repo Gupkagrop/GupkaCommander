@@ -191,6 +191,17 @@ Ollama как источник текстовой модели, укажите �
 Список поддерживаемых полей приведён в документации совместимости Ollama.
 [OpenAI compatibility](https://github.com/ollama/ollama/blob/main/docs/api/openai-compatibility.mdx)
 
+### Облачная модель OpenRouter
+
+В настройках выберите OpenRouter и укажите идентификатор модели из каталога. Задайте
+`OPENROUTER_API_KEY` в окружении приложения или в `.env` каталога данных, затем перезапустите
+помощника. Для многошаговых задач выбирайте модель с поддержкой инструментов.
+
+Облачный режим передаёт OpenRouter текущую команду и текстовые наблюдения задачи.
+Снимки отправляются при включённом разрешении в настройках модели. Сохранённая история
+диалогов и персональная память в облачный запрос не добавляются.
+[Документация API OpenRouter](https://openrouter.ai/docs/api/api-reference/chat/send-chat-completion-request)
+
 ### Проверки на Windows
 
 Портативная сборка [v2.0.1-rc.3](https://github.com/Gupkagrop/GupkaCommander/releases/tag/v2.0.1-rc.3)
