@@ -39,6 +39,7 @@ from core.app_finder import AppFinder, AppInfo
 from core.brain.llama_manager import LlamaServerManager
 from core.brain.llm_client import DEFAULT_CHAT_SYSTEM_PROMPT, LocalLLMClient
 from core.brain.model_lifecycle import ModelLifecycle, ModelState
+from core.brain.model_settings import parse_local_model_settings
 from core.browser.cdp_bridge import BrowserCDPBridge
 from core.consent import (
     ConsentRequiredError,
@@ -233,7 +234,10 @@ class GupkaCommanderApp(QObject):
         self.app_finder = app_finder or AppFinder()
         self.os_controller = os_controller or OSController()
         self.intent_router = intent_router or IntentRouter()
-        self.llm_client = llm_client or LocalLLMClient(router=self.intent_router)
+        if llm_client is None:
+            self.llm_client, self._uses_ollama = self._configured_llm_client(self.intent_router)
+        else:
+            self.llm_client, self._uses_ollama = llm_client, False
         self.vision_agent = vision_agent or VisionAgent()
         self.uia_manager = uia_manager or UIAutomationManager()
         self.failsafe_monitor = failsafe_monitor or get_failsafe_monitor()
@@ -246,6 +250,7 @@ class GupkaCommanderApp(QObject):
             if enable_llm_autostart
             and llama_manager is None
             and llm_client is None
+            and not self._uses_ollama
             and self.llm_client.api_base == "http://127.0.0.1:8080/v1"
             else None
         )
@@ -355,6 +360,26 @@ class GupkaCommanderApp(QObject):
             logger.warning("Не удалось инициализировать ReActEngine: %s", exc)
             self.react_engine = None
         return self.react_engine
+
+    @staticmethod
+    def _configured_llm_client(router: IntentRouter) -> tuple[LocalLLMClient, bool]:
+        """Создаёт клиент, выбранный в профиле при запуске приложения."""
+        try:
+            path = get_config_path("settings.json")
+            settings = parse_local_model_settings(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, ValueError) as exc:
+            logger.warning("Не удалось прочитать настройки текстовой модели: %s", exc)
+            return LocalLLMClient(router=router), False
+        if settings.source == "ollama":
+            client = LocalLLMClient(
+                api_base=settings.api_base,
+                model_name=settings.model,
+                router=router,
+                dialect="ollama",
+                supports_images=settings.supports_images,
+            )
+            return client, True
+        return LocalLLMClient(router=router), False
 
     @staticmethod
     def _load_ui_settings() -> dict[str, Any]:
@@ -1082,6 +1107,8 @@ class GupkaCommanderApp(QObject):
 
     def _offline_casual_chat_reply(self, text: str) -> str:
         """Безопасный ответ для CASUAL_CHAT при оффлайн LLM без запуска поиска в браузере."""
+        if self._uses_ollama:
+            return "Ollama недоступна. Проверьте запуск сервера и модель в настройках."
         fallback_engine = getattr(self.llm_client, "fallback_engine", None)
         if fallback_engine is not None and hasattr(fallback_engine, "respond"):
             try:
@@ -1167,6 +1194,8 @@ class GupkaCommanderApp(QObject):
         if engine is None or (not is_driver_check(text) and not self._ensure_model_ready()):
             if resume_id is not None:
                 return "Продолжение отложено. Локальная модель пока недоступна."
+            if self._uses_ollama:
+                return "Ollama недоступна. Проверьте запуск сервера и модель в настройках."
             return self._handle_ai_cognitive(text)
 
         self._agent_step_cards.clear()
@@ -2163,6 +2192,10 @@ class GupkaCommanderApp(QObject):
 
     def _start_llama_servers(self) -> None:
         """Запускает VLM (:8080) и Qwen3-TTS (:8081) под контролем VRAMBudgetGuard."""
+        if self._uses_ollama:
+            if self.enable_voice:
+                threading.Thread(target=self.llama_manager.start_tts, daemon=True).start()
+            return
         if self.model_lifecycle:
             self.model_lifecycle.preload()
             return

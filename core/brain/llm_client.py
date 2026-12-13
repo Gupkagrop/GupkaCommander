@@ -14,7 +14,8 @@ import logging
 import os
 import re
 from collections.abc import Callable, Iterator
-from typing import Any
+from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import requests
 
@@ -707,6 +708,8 @@ class LocalLLMClient:
         router: IntentRouter | None = None,
         session: requests.Session | None = None,
         enable_thinking: bool = False,
+        dialect: Literal["llama", "ollama"] = "llama",
+        supports_images: bool = True,
     ) -> None:
         """Инициализация клиента локального LLM.
 
@@ -718,13 +721,29 @@ class LocalLLMClient:
             session: Сессия requests (создается новая при отсутствии).
             enable_thinking: Разрешать ли модели режим внутренних рассуждений.
         """
+        if dialect not in {"llama", "ollama"}:
+            raise ValueError("Неизвестный формат локального LLM.")
+        self.dialect = dialect
+        self.supports_images = supports_images
         env_base = os.getenv("LOCAL_LLM_API_BASE", "http://127.0.0.1:8080/v1")
         selected_base = api_base if api_base is not None else env_base
         env_model = os.getenv("LOCAL_LLM_MODEL", DEFAULT_MODEL_NAME)
+        if dialect == "ollama":
+            parsed_base = urlsplit(selected_base)
+            if (
+                not is_loopback_http(selected_base)
+                or parsed_base.username is not None
+                or parsed_base.password is not None
+                or parsed_base.query
+                or parsed_base.fragment
+            ):
+                raise ValueError("Ollama требует локальный HTTP-адрес без учётных данных.")
         self.api_base: str = selected_base.rstrip("/")
         self.model_name: str = model_name if model_name is not None else env_model
         self.timeout_seconds: float = timeout_seconds
         self.session: requests.Session = session or requests.Session()
+        if self.dialect == "ollama":
+            self.session.trust_env = False
         self._direct_transport = session is None and is_loopback_http(self.api_base)
         self.router: IntentRouter = router or IntentRouter()
         self.fallback_engine: FallbackRuleEngine = FallbackRuleEngine(router=self.router)
@@ -735,9 +754,17 @@ class LocalLLMClient:
         """Проверка доступности локального инференс-сервера."""
         try:
             url = f"{self.api_base}/models"
-            resp = self.session.get(url, timeout=min(1.5, self.timeout_seconds))
-            return resp.status_code == 200
-        except requests.RequestException:
+            kwargs: dict[str, Any] = {"allow_redirects": False} if self.dialect == "ollama" else {}
+            resp = self.session.get(url, timeout=min(1.5, self.timeout_seconds), **kwargs)
+            if resp.status_code != 200:
+                return False
+            if self.dialect == "ollama":
+                models = resp.json().get("data", [])
+                return any(
+                    item.get("id") == self.model_name for item in models if isinstance(item, dict)
+                )
+            return True
+        except (requests.RequestException, ValueError, AttributeError, TypeError):
             return False
 
     @staticmethod
@@ -764,7 +791,7 @@ class LocalLLMClient:
     ) -> None:
         """Добавляет chat_template_kwargs для отключения thinking-режима Qwen3.5."""
         use_thinking: bool = self.enable_thinking if enable_thinking is None else enable_thinking
-        if not use_thinking:
+        if not use_thinking and self.dialect == "llama":
             payload["chat_template_kwargs"] = {"enable_thinking": False}
 
     def generate_response(
@@ -789,7 +816,12 @@ class LocalLLMClient:
         self._apply_thinking_option(payload, enable_thinking)
 
         try:
-            resp = self.session.post(url, json=payload, timeout=self.timeout_seconds)
+            resp = self.session.post(
+                url,
+                json=payload,
+                timeout=self.timeout_seconds,
+                allow_redirects=self.dialect != "ollama",
+            )
             if resp.status_code == 200:
                 data: dict[str, Any] = resp.json()
                 choices: list[dict[str, Any]] = data.get("choices", [])
@@ -808,6 +840,8 @@ class LocalLLMClient:
         self, image_b64: str, *, cancelled: Callable[[], bool], deadline: float
     ) -> str:
         """Переписывает текст кадра отдельным запросом без истории и инструментов."""
+        if not self.supports_images:
+            return ""
         content = [
             {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image_b64}"}},
             {"type": "text", "text": "Перепиши видимый текст строка за строкой. Без пояснений."},
@@ -958,7 +992,13 @@ class LocalLLMClient:
                     lines = iter(local.readline, b"")
                     yield from self._parse_sse_stream(lines)
             return
-        response = self.session.post(url, json=payload, timeout=self.timeout_seconds, stream=True)
+        response = self.session.post(
+            url,
+            json=payload,
+            timeout=self.timeout_seconds,
+            stream=True,
+            allow_redirects=self.dialect != "ollama",
+        )
         try:
             if response.status_code == 200:
                 yield from self._read_sse_stream(response)
@@ -982,7 +1022,7 @@ class LocalLLMClient:
         """
         url = f"{self.api_base}/chat/completions"
         user_content: Any
-        if image_b64 is not None:
+        if image_b64 is not None and self.supports_images:
             user_content = [
                 {
                     "type": "image_url",
@@ -1001,7 +1041,11 @@ class LocalLLMClient:
             "(включая 'открой прикольное видео на ютуб на свой вкус'), обязательно вызывай "
             "search_web с engine='youtube' и конкретным интересным поисковым запросом."
         )
-        if image_b64 is not None:
+        if image_b64 is not None and not self.supports_images:
+            sys_prompt += (
+                "\nИзображение недоступно для выбранной модели. Не предполагай его содержимое."
+            )
+        if image_b64 is not None and self.supports_images:
             sys_prompt += (
                 "\nК запросу приложено изображение окна. Используй видимый текст и элементы "
                 "на изображении при выборе следующего действия."
@@ -1019,6 +1063,8 @@ class LocalLLMClient:
             "temperature": 0.1,
             "max_tokens": 1024,
         }
+        if self.dialect == "ollama":
+            payload.pop("tool_choice")
         self._apply_thinking_option(payload, enable_thinking)
 
         try:
@@ -1026,6 +1072,9 @@ class LocalLLMClient:
             check_request(cancelled, deadline)
             if parsed is not None:
                 actions = self._parse_tool_calls_from_response(parsed)
+                if self.dialect == "ollama":
+                    allowed = {tool["function"]["name"] for tool in tools}
+                    return [action for action in actions if action["tool"] in allowed]
                 if actions:
                     return actions
         except requests.RequestException as err:
@@ -1050,7 +1099,12 @@ class LocalLLMClient:
                 except (ValueError, UnicodeDecodeError):
                     data = None
         else:
-            response = self.session.post(url, json=payload, timeout=self.timeout_seconds)
+            response = self.session.post(
+                url,
+                json=payload,
+                timeout=self.timeout_seconds,
+                allow_redirects=self.dialect != "ollama",
+            )
             data = response.json() if response.status_code == 200 else None
         return data if isinstance(data, dict) else None
 

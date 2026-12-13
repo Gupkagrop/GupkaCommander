@@ -397,3 +397,105 @@ class TestLocalLLMClientStreaming:
         """Проверка передачи пустого запроса (возврат пустого итератора)."""
         chunks = list(client.generate_response_stream("   "))
         assert chunks == []
+
+
+def test_ollama_chat_and_planner_use_compatible_payload() -> None:
+    session = MagicMock(spec=requests.Session)
+    client = LocalLLMClient(
+        api_base="http://127.0.0.1:11434/v1",
+        model_name="qwen3:4b",
+        session=session,
+        dialect="ollama",
+    )
+    response = MagicMock(status_code=200)
+    response.iter_lines.return_value = iter(
+        [
+            'data: {"choices":[{"delta":{"content":"Привет"}}]}',
+            b"data: [DONE]",
+        ]
+    )
+    session.post.return_value = response
+    assert "".join(client.generate_response_stream("Привет")) == "Привет"
+    payload = session.post.call_args.kwargs["json"]
+    assert payload["model"] == "qwen3:4b"
+    assert payload["stream"] is True
+    assert "chat_template_kwargs" not in payload
+    response.json.return_value = {
+        "choices": [
+            {
+                "message": {
+                    "tool_calls": [
+                        {
+                            "function": {
+                                "name": "open_application",
+                                "arguments": '{"app_name":"notepad"}',
+                            }
+                        }
+                    ]
+                }
+            }
+        ]
+    }
+    assert client.plan_actions("открой блокнот")[0]["parameters"] == {"app_name": "notepad"}
+    payload = session.post.call_args.kwargs["json"]
+    assert "tool_choice" not in payload
+    assert "chat_template_kwargs" not in payload
+    assert (
+        client.plan_actions("открой блокнот", excluded_tools=frozenset({"open_application"})) == []
+    )
+
+
+def test_ollama_cancelled_request_does_not_send() -> None:
+    session = MagicMock(spec=requests.Session)
+    client = LocalLLMClient(session=session, dialect="ollama")
+    with pytest.raises(InterruptedError):
+        client.plan_actions("открой блокнот", cancelled=lambda: True)
+    session.post.assert_not_called()
+
+
+def test_ollama_text_only_omits_image_and_checks_selected_model() -> None:
+    session = MagicMock(spec=requests.Session)
+    client = LocalLLMClient(
+        session=session, dialect="ollama", model_name="test", supports_images=False
+    )
+    response = MagicMock(status_code=200)
+    response.json.return_value = {"data": [{"id": "test"}]}
+    session.get.return_value = response
+    assert client.is_healthy()
+    response.json.return_value = {"data": [{"id": "other"}]}
+    assert not client.is_healthy()
+    response.json.return_value = {"choices": []}
+    session.post.return_value = response
+    client.plan_actions("прочитай экран", image_b64="sensitive")
+    payload = session.post.call_args.kwargs["json"]
+    assert payload["messages"][-1]["content"] == "прочитай экран"
+    assert "Изображение недоступно" in payload["messages"][0]["content"]
+    session.post.reset_mock()
+    assert (
+        client.transcribe_visible_text("sensitive", cancelled=lambda: False, deadline=9999999999)
+        == ""
+    )
+    session.post.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "base",
+    [
+        "https://127.0.0.1:11434/v1",
+        "http://example.com/v1",
+        "http://user:secret@localhost:11434/v1",
+        "http://localhost:11434/v1?redirect=example.com",
+    ],
+)
+def test_ollama_rejects_nonlocal_or_credentialed_url(base: str) -> None:
+    with pytest.raises(ValueError):
+        LocalLLMClient(api_base=base, dialect="ollama")
+
+
+def test_ollama_health_disables_redirects_and_environment_proxy() -> None:
+    session = MagicMock(spec=requests.Session)
+    session.get.return_value = MagicMock(status_code=302)
+    client = LocalLLMClient(api_base="http://localhost:11434/v1", session=session, dialect="ollama")
+    assert session.trust_env is False
+    assert not client.is_healthy()
+    assert session.get.call_args.kwargs["allow_redirects"] is False

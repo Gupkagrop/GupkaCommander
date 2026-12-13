@@ -1,0 +1,47 @@
+"""Проверка настроек локального сервера моделей."""
+
+from dataclasses import dataclass
+from urllib.parse import urlsplit
+
+
+@dataclass(frozen=True)
+class LocalModelSettings:
+    """Выбранный источник локальной модели и параметры подключения."""
+
+    source: str = "bundled"
+    api_base: str = "http://127.0.0.1:11434/v1"
+    model: str = ""
+    supports_images: bool = False
+
+
+def parse_local_model_settings(settings: object) -> LocalModelSettings:
+    """Проверяет локальный адрес Ollama и имя выбранной модели."""
+    if not isinstance(settings, dict):
+        raise ValueError("Настройки модели повреждены.")
+    models = settings.get("models", {})
+    llm = models.get("llm", {}) if isinstance(models, dict) else {}
+    if not isinstance(llm, dict):
+        raise ValueError("Настройки модели повреждены.")
+    source = llm.get("source", "bundled")
+    if not isinstance(source, str) or source not in {"bundled", "ollama"}:
+        raise ValueError("Неизвестный источник модели.")
+    url = str(llm.get("api_base", "http://127.0.0.1:11434/v1")).strip().rstrip("/")
+    raw_model = llm.get("model", "")
+    model = raw_model.strip() if isinstance(raw_model, str) else ""
+    if source == "ollama":
+        try:
+            parsed = urlsplit(url)
+            valid = (
+                parsed.scheme == "http"
+                and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+                and parsed.username is None and parsed.password is None
+                and parsed.port is not None and 1 <= parsed.port <= 65535
+                and parsed.path == "/v1" and not parsed.query and not parsed.fragment
+            )
+        except ValueError:
+            valid = False
+        if not valid:
+            raise ValueError("Укажите локальный HTTP-адрес Ollama с портом и путём /v1.")
+        if not model or len(model) > 256 or any(ord(char) < 32 for char in model):
+            raise ValueError("Укажите название модели Ollama.")
+    return LocalModelSettings(source, url, model, llm.get("supports_images") is True)

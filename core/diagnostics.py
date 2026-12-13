@@ -5,7 +5,8 @@ import subprocess
 from pathlib import Path
 
 from core.brain.llama_manager import LlamaServerManager
-from core.paths import get_bundle_root, get_data_root, is_frozen
+from core.brain.model_settings import parse_local_model_settings
+from core.paths import get_bundle_root, get_config_path, get_data_root, is_frozen
 
 
 def source_revision(root: Path) -> dict[str, object]:
@@ -28,11 +29,21 @@ def capture_diagnostics() -> dict[str, object]:
         revision = source_revision(root)
     manager = LlamaServerManager()
     model, projector = manager.find_model_paths()
+    try:
+        settings_path = get_config_path("settings.json")
+        raw_settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        configured = parse_local_model_settings(raw_settings)
+    except (OSError, ValueError):
+        configured = None
     return {
         "build": revision,
         "packaged": is_frozen(),
         "data_root": str(get_data_root()),
         "model": str(model) if model else None,
+        "configured_model_source": configured.source if configured else "bundled",
+        "external_model": (
+            configured.model if configured and configured.source == "ollama" else None
+        ),
         "projector": str(projector) if projector else None,
         "available_backends": {name: str(binary) for name, binary in manager.model_backends()},
     }

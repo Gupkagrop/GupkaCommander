@@ -29,6 +29,7 @@ from core.consent import ConsentTarget
 from core.failsafe import FailSafeMonitor
 from core.memory import MemoryManager
 from core.os_controller import OSController
+from core.routing.intent_router import IntentRouter
 from core.voice.voice_pipeline import VoicePipeline
 from gui.dock_manager import DisplayMode, DockPosition
 from gui.hotkey_manager import HotkeyManager
@@ -87,6 +88,36 @@ def _build_app(
         enable_tray=False,
     )
     return app, mock_os, mock_llm, mock_failsafe, memory
+
+
+def test_ollama_profile_selects_external_client_and_skips_bundled_autostart(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GUPKA_DATA_DIR", str(tmp_path))
+    config = tmp_path / "config" / "settings.json"
+    config.parent.mkdir()
+    config.write_text(
+        json.dumps({"models": {"llm": {"source": "ollama", "model": "qwen3:4b"}}}),
+        encoding="utf-8",
+    )
+    client, uses_ollama = GupkaCommanderApp._configured_llm_client(IntentRouter())
+    assert uses_ollama
+    assert client.api_base == "http://127.0.0.1:11434/v1"
+    assert client.model_name == "qwen3:4b"
+
+    with patch("main.LlamaServerManager") as manager:
+        app = GupkaCommanderApp(
+            app=qapp, enable_voice=False, enable_hotkey=False, enable_tray=False,
+            enable_llm_autostart=True,
+        )
+        try:
+            assert app.model_lifecycle is None
+            app._start_llama_servers()
+            manager.return_value.start_all.assert_not_called()
+            with patch.object(app.llm_client, "is_healthy", return_value=False):
+                assert "Ollama недоступна" in app._handle_casual_chat("Привет")
+        finally:
+            app.shutdown()
 
 
 def test_casual_chat_uses_history_without_plan_actions(qapp: QApplication, tmp_path: Path) -> None:

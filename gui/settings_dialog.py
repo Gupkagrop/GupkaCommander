@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPushButton,
     QSpinBox,
@@ -35,6 +36,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.bootstrap import DependencyManager
+from core.brain.model_settings import parse_local_model_settings
 from core.paths import get_config_path, get_data_root, get_icon_path
 from gui.theme_manager import DARK_TOKENS, ThemeManager, ThemeMode, ThemeTokens
 
@@ -196,6 +198,10 @@ def _default_settings() -> dict[str, Any]:
                 "fallback_engine": "piper",
             },
             "llm": {
+                "source": "bundled",
+                "api_base": "http://127.0.0.1:11434/v1",
+                "model": "",
+                "supports_images": False,
                 "jev_routing": False,
                 "autostart": True,
                 "n_gpu_layers": 99,
@@ -510,6 +516,28 @@ class SettingsDialog(QDialog):
         layout.addLayout(form)
 
         llm_cfg = self._data["models"]["llm"]
+        source_form = QFormLayout()
+        self.llm_source_combo = QComboBox(card)
+        _populate_combo(
+            self.llm_source_combo,
+            (("Встроенная", "bundled"), ("Ollama", "ollama")),
+            str(llm_cfg.get("source", "bundled")),
+        )
+        self.llm_api_input = QLineEdit(
+            str(llm_cfg.get("api_base", "http://127.0.0.1:11434/v1")), card
+        )
+        self.llm_model_input = QLineEdit(str(llm_cfg.get("model", "")), card)
+        self.llm_model_input.setPlaceholderText("Например, qwen3:4b")
+        source_form.addRow("Источник модели:", self.llm_source_combo)
+        source_form.addRow("Адрес Ollama:", self.llm_api_input)
+        source_form.addRow("Модель Ollama:", self.llm_model_input)
+        self.llm_images_cb = QCheckBox("Модель поддерживает изображения", card)
+        self.llm_images_cb.setChecked(llm_cfg.get("supports_images") is True)
+        source_form.addRow("", self.llm_images_cb)
+        layout.addLayout(source_form)
+        hint = QLabel("Источник модели применяется после перезапуска.", card)
+        hint.setObjectName("hintLabel")
+        layout.addWidget(hint)
         self.jev_routing_cb = QCheckBox("Уточнять название приложения через JEV", card)
         self.jev_routing_cb.setToolTip(
             "При неоднозначном названии команда и названия подходящих приложений "
@@ -524,6 +552,16 @@ class SettingsDialog(QDialog):
         )
         self.llm_autostart_cb.setChecked(bool(llm_cfg.get("autostart", True)))
         layout.addWidget(self.llm_autostart_cb)
+
+        def update_source() -> None:
+            external = _combo_value(self.llm_source_combo, "bundled") == "ollama"
+            self.llm_api_input.setEnabled(external)
+            self.llm_model_input.setEnabled(external)
+            self.llm_images_cb.setEnabled(external)
+            self.llm_autostart_cb.setEnabled(not external)
+
+        self.llm_source_combo.currentIndexChanged.connect(update_source)
+        update_source()
 
         self.show_bootstrap_cb = QCheckBox(
             "Показывать мастер загрузки моделей при запуске, если чего-то не хватает", card
@@ -600,6 +638,11 @@ class SettingsDialog(QDialog):
             tts_cfg["piper_upgrade_offered"] = True
         tts_cfg["engine"] = tts_engine
         llm_cfg = self._data["models"]["llm"]
+        llm_cfg["source"] = _combo_value(self.llm_source_combo, "bundled")
+        llm_cfg["api_base"] = self.llm_api_input.text().strip()
+        llm_cfg["model"] = self.llm_model_input.text().strip()
+        llm_cfg["supports_images"] = self.llm_images_cb.isChecked()
+        parse_local_model_settings(self._data)
         llm_cfg["jev_routing"] = self.jev_routing_cb.isChecked()
         llm_cfg["autostart"] = bool(self.llm_autostart_cb.isChecked())
 
@@ -616,5 +659,9 @@ class SettingsDialog(QDialog):
 
     def _handle_save(self) -> None:
         """Сохраняет настройки и закрывает диалог с кодом Accepted."""
-        self.save_settings()
+        try:
+            self.save_settings()
+        except ValueError as exc:
+            QMessageBox.warning(self, "Настройки модели", str(exc))
+            return
         self.accept()
