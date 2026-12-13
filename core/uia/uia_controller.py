@@ -196,6 +196,48 @@ class UIAutomationManager:
             logger.debug("Не удалось проверить выделение UIA: %s", exc)
             return False
 
+    def full_selection_identity(self, expected_window: int) -> tuple[int, ...] | None:
+        """Запоминает идентификатор активного поля с полным выделением."""
+        try:
+            focus = self._auto.GetFocusedControl()
+            identity = tuple(focus.GetRuntimeId())
+            if not identity or not self.has_full_text_selection(expected_window):
+                return None
+            current = self._auto.GetFocusedControl()
+            if tuple(current.GetRuntimeId()) != identity:
+                return None
+            return identity
+        except Exception as exc:
+            logger.debug("Не удалось определить выделенное поле UIA: %s", exc)
+            return None
+
+    def matches_focused_text(
+        self, expected_window: int, identity: tuple[int, ...], expected: str
+    ) -> bool:
+        """Ограниченно сверяет текст исходного активного поля без чтения паролей."""
+        try:
+            if not expected_window or win32gui.GetForegroundWindow() != expected_window:
+                return False
+            focus = self._auto.GetFocusedControl()
+            _, process = win32process.GetWindowThreadProcessId(expected_window)
+            if focus.IsPassword or focus.ProcessId != process:
+                return False
+            if tuple(focus.GetRuntimeId()) != identity:
+                return False
+            pattern = self._get_pattern(focus, auto.PatternId.TextPattern)
+            if pattern is None:
+                return False
+            actual = pattern.DocumentRange.GetText(len(expected) * 2 + 1)
+            current = self._auto.GetFocusedControl()
+            return (
+                actual == expected
+                and tuple(current.GetRuntimeId()) == identity
+                and win32gui.GetForegroundWindow() == expected_window
+            )
+        except Exception as exc:
+            logger.debug("Не удалось сверить текст активного поля UIA: %s", exc)
+            return False
+
     def _walk_control_safe(self, parent: Any, max_depth: int) -> Iterator[tuple[Any, int]]:
         """Безопасный обход дерева элементов с ограничением глубины и перехватом ошибок."""
         if hasattr(self._auto, "WalkControl"):

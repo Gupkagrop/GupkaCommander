@@ -99,6 +99,25 @@ def test_visual_finish_requires_matching_line_from_separate_read() -> None:
     assert result.evidence.kind == "vision"
 
 
+def test_text_readback_is_exposed_once_and_only_in_the_same_window() -> None:
+    engine = ReActEngine(MagicMock(), MagicMock(), step_verifier=MagicMock())
+    region = MonitorInfo(1, 0, 0, 100, 100)
+    evidence = GoalEvidence("uia", "Контрольный результат")
+    for window in (11, 22):
+        observations = [_Observation(region, "", "", foreground_id=window) for _ in range(2)]
+        context = _RunContext(time.monotonic() + 5, 2, text_readback=(11, evidence))
+        with (
+            patch.object(engine, "_observe", side_effect=observations),
+            patch.object(engine, "_check_budget"),
+            patch.object(engine, "_plan_step_actions", return_value=[{}]),
+            patch.object(engine, "_execute_batch", return_value=None),
+        ):
+            engine._run_steps("Замени текст", context, None)
+        assert (evidence in observations[0].evidence) == (window == 11)
+        assert evidence not in observations[1].evidence
+        assert context.text_readback is None
+
+
 def test_resume_cannot_finish_on_the_saved_intermediate_state() -> None:
     client = MagicMock()
     engine = ReActEngine(client, MagicMock())

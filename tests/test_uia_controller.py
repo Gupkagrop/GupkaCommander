@@ -53,6 +53,42 @@ def test_full_text_selection_checks_the_active_field_and_range() -> None:
         selected.Compare.assert_not_called()
 
 
+def test_focused_text_readback_is_bounded_and_rejects_changed_target() -> None:
+    automation = MagicMock()
+    focus = automation.GetFocusedControl.return_value
+    focus.IsPassword = False
+    focus.ProcessId = 7
+    focus.GetRuntimeId.return_value = [1, 2]
+    document = focus.GetPattern.return_value.DocumentRange
+    document.GetText.return_value = "Привет"
+    manager = UIAutomationManager(auto_module=automation)
+    with (
+        patch("core.uia.uia_controller.win32gui.GetForegroundWindow", return_value=11),
+        patch("core.uia.uia_controller.win32process.GetWindowThreadProcessId", return_value=(2, 7)),
+    ):
+        assert manager.matches_focused_text(11, (1, 2), "Привет")
+        document.GetText.assert_called_once_with(13)
+        document.GetText.return_value = "Привет!"
+        assert not manager.matches_focused_text(11, (1, 2), "Привет")
+        document.GetText.reset_mock()
+        assert not manager.matches_focused_text(11, (1, 3), "Привет")
+        focus.IsPassword = True
+        assert not manager.matches_focused_text(11, (1, 2), "Привет")
+        document.GetText.assert_not_called()
+
+
+def test_full_selection_identity_rejects_focus_change() -> None:
+    automation = MagicMock()
+    first = MagicMock()
+    first.GetRuntimeId.return_value = [1]
+    second = MagicMock()
+    second.GetRuntimeId.return_value = [2]
+    automation.GetFocusedControl.side_effect = [first, second]
+    manager = UIAutomationManager(auto_module=automation)
+    with patch.object(manager, "has_full_text_selection", return_value=True):
+        assert manager.full_selection_identity(11) is None
+
+
 def test_text_confirmation_accepts_a_late_observed_value() -> None:
     observed = iter(["начало ", "начало Ёжик — образец"])
     assert verify_text_entry(lambda: next(observed), "начало ", "Ёжик — образец", FailSafeMonitor())

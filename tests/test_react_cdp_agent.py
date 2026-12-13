@@ -426,6 +426,78 @@ class TestStepVerifierAndToolRegistry:
             -850, 120, normalized=False, verify_change=False, monitor_index=2
         )
 
+    def test_type_text_reports_confirmed_replacement_only_after_readback(self) -> None:
+        uia = MagicMock()
+        uia.full_selection_identity.return_value = (1, 2)
+        uia.matches_focused_text.return_value = True
+        vision = MagicMock()
+        registry = ToolRegistry(
+            os_controller=MagicMock(), app_finder=MagicMock(), uia_manager=uia,
+            vision_agent=vision, failsafe_monitor=FailSafeMonitor(),
+        )
+        with patch("core.agent.tool_registry.win32gui.GetForegroundWindow", return_value=11):
+            result = registry.execute("type_text", {"text": "Новый текст"})
+        vision.type_text.assert_called_once_with("Новый текст")
+        uia.matches_focused_text.assert_called_once_with(11, (1, 2), "Новый текст")
+        assert result.evidence is not None
+        assert result.evidence.detail == "Новый текст"
+        assert "Новый текст" in result.output
+
+    def test_type_text_does_not_confirm_unselected_or_submitted_text(self) -> None:
+        uia = MagicMock()
+        uia.full_selection_identity.return_value = None
+        registry = ToolRegistry(
+            os_controller=MagicMock(), app_finder=MagicMock(), uia_manager=uia,
+            vision_agent=MagicMock(), failsafe_monitor=FailSafeMonitor(),
+        )
+        with patch("core.agent.tool_registry.win32gui.GetForegroundWindow", return_value=11):
+            assert registry.execute("type_text", {"text": "текст"}).evidence is None
+            result = registry.execute("type_text", {"text": "текст", "press_enter": True})
+            assert result.evidence is None
+        uia.matches_focused_text.assert_not_called()
+
+    def test_input_rejects_foreground_change_before_dispatch(self) -> None:
+        vision = MagicMock()
+        registry = ToolRegistry(
+            os_controller=MagicMock(), app_finder=MagicMock(), vision_agent=vision,
+            failsafe_monitor=FailSafeMonitor(),
+        )
+        with patch("core.agent.tool_registry.win32gui.GetForegroundWindow", return_value=22):
+            typed = registry.execute("type_text", {"text": "abc"}, expected_window=11)
+            pressed = registry.execute("press_key", {"key": "ctrl+a"}, expected_window=11)
+        assert typed.error == pressed.error == "safety_gate_blocked"
+        vision.type_text.assert_not_called()
+        vision.hotkey.assert_not_called()
+
+    def test_type_text_rejects_changed_selected_field(self) -> None:
+        uia = MagicMock()
+        uia.full_selection_identity.side_effect = [(1,), (2,)]
+        vision = MagicMock()
+        registry = ToolRegistry(
+            os_controller=MagicMock(), app_finder=MagicMock(), uia_manager=uia,
+            vision_agent=vision, failsafe_monitor=FailSafeMonitor(),
+        )
+        with patch("core.agent.tool_registry.win32gui.GetForegroundWindow", return_value=11):
+            result = registry.execute("type_text", {"text": "abc"}, expected_window=11)
+        assert result.error == "safety_gate_blocked"
+        vision.type_text.assert_not_called()
+
+    def test_type_text_preserves_unverified_result_if_focus_changes_before_enter(self) -> None:
+        vision = MagicMock()
+        registry = ToolRegistry(
+            os_controller=MagicMock(), app_finder=MagicMock(), vision_agent=vision,
+            failsafe_monitor=FailSafeMonitor(),
+        )
+        with patch(
+            "core.agent.tool_registry.win32gui.GetForegroundWindow", side_effect=[11, 11, 22]
+        ):
+            result = registry.execute(
+                "type_text", {"text": "abc", "press_enter": True}, expected_window=11
+            )
+        assert result.error == "focus_changed"
+        vision.type_text.assert_called_once_with("abc")
+        vision.press_key.assert_not_called()
+
 
 class TestReActEngineIntegration:
     """Сквозные интеграционные тесты ReActEngine (Observe -> Think -> Act -> Verify)."""

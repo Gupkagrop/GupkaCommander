@@ -91,6 +91,8 @@ _BASE_REACT_SYSTEM_PROMPT = (
     "Для нарисованной кнопки, которой нет в списке UIA или SoM, используй click_screen "
     "по центру кнопки на кадре. Индекс в квадратных скобках не является именем элемента UIA. "
     "Никогда не нажимай кнопки рамки окна Свернуть/Закрыть, если пользователь не просил. "
+    "При замене выделенного текста введи только запрошенный текст. "
+    "Если ввод уже подтверждён чтением поля, используй это наблюдение для итога. "
     "Когда цель достигнута, вызови finish_task с итогом на русском языке и evidence: "
     "дословная строка из актуального наблюдения, которая подтверждает цель. "
     "Если на странице уже появился ожидаемый результат, сразу вызови finish_task "
@@ -173,6 +175,7 @@ class _RunContext:
     visual_focus: int | None = None
     named_window_title: str = ""
     expected_clicks: int = 0
+    text_readback: tuple[int, GoalEvidence] | None = None
 
     def readout_due(self) -> bool:
         """После явной последовательности разрешает чтение итога."""
@@ -639,7 +642,12 @@ class ReActEngine:
         if self.checkpoint_store is not None and context.checkpoint_id is not None:
             self.checkpoint_store.pending(context.checkpoint_id)
         with consent_deadline(context.deadline):
-            if expected_focus is not None and tool_name in {"click_screen", "click_som"}:
+            if expected_focus is not None and tool_name in {
+                "click_screen",
+                "click_som",
+                "press_key",
+                "type_text",
+            }:
                 result = self.tool_registry.execute(
                     tool_name, params, expected_window=expected_focus
                 )
@@ -957,6 +965,13 @@ class ReActEngine:
                 context.visual_focus = None
             if result.error == "safety_gate_blocked":
                 return _Outcome("blocked", result.output)
+            if tool == "type_text" and result.success and result.evidence and expected_focus:
+                context.text_readback = (expected_focus, result.evidence)
+                context.hint = (
+                    "Введённый текст уже подтверждён чтением поля. Не вводи его повторно. "
+                    "Если осталось только сообщить итог, вызови finish_task."
+                )
+                break
             if loop or not result.success:
                 context.last_failed_target = (tool, params)
                 context.last_failed_scene = obs.evidence
@@ -1092,6 +1107,12 @@ class ReActEngine:
             )
             started = time.perf_counter()
             obs = self._observe(context.escalated, goal=goal)
+            if context.text_readback is not None:
+                window, evidence = context.text_readback
+                context.text_readback = None
+                if obs.foreground_id == window:
+                    obs.evidence += (evidence,)
+                    obs.summary_text += f"\n\nПодтверждённое значение поля UIA:\n{evidence.detail}"
             if target is not None and obs.foreground_id != target:
                 return _Outcome("blocked", "Указанное окно потеряло фокус во время наблюдения.")
             if context.visual_focus is not None and context.visual_focus != obs.foreground_id:

@@ -820,9 +820,51 @@ class ToolRegistry:
             return self._result("type_text", False, "VisionAgent не инициализирован.")
         text = str(params.get("text", ""))
         press_enter = bool(params.get("press_enter", False))
+        window = win32gui.GetForegroundWindow()
+        expected_window = params.get("_expected_window")
+        if isinstance(expected_window, int) and window != expected_window:
+            return self._result(
+                "type_text", False, "Активное окно изменилось.", error="safety_gate_blocked"
+            )
+        selection = None
+        if self.uia_manager is not None and text and len(text) <= 512 and not press_enter:
+            selection = self.uia_manager.full_selection_identity(window)
+        self.failsafe_monitor.check_abort()
+        if isinstance(expected_window, int) and win32gui.GetForegroundWindow() != expected_window:
+            return self._result(
+                "type_text", False, "Активное окно изменилось.", error="safety_gate_blocked"
+            )
+        if (
+            selection
+            and self.uia_manager is not None
+            and self.uia_manager.full_selection_identity(window) != selection
+        ):
+            return self._result(
+                "type_text", False, "Выделенное поле изменилось.", error="safety_gate_blocked"
+            )
         self.vision_agent.type_text(text)
         if press_enter:
+            if (
+                isinstance(expected_window, int)
+                and win32gui.GetForegroundWindow() != expected_window
+            ):
+                return self._result(
+                    "type_text", False, "Окно изменилось после ввода текста.", error="focus_changed"
+                )
             self.vision_agent.press_key("enter")
+        if selection and self.uia_manager is not None:
+            deadline = time.monotonic() + 0.35
+            while True:
+                self.failsafe_monitor.check_abort()
+                confirmed = self.uia_manager.matches_focused_text(window, selection, text)
+                self.failsafe_monitor.check_abort()
+                if confirmed:
+                    result = self._result("type_text", True, f"Текст поля подтверждён: «{text}».")
+                    return dataclasses.replace(result, evidence=GoalEvidence("uia", text))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self.failsafe_monitor.abort_event.wait(min(0.05, remaining))
         return self._result("type_text", True, f"Введён текст ({len(text)} симв.).")
 
     def _tool_press_key(self, params: dict[str, Any]) -> ToolExecutionResult:
@@ -836,6 +878,11 @@ class ToolRegistry:
         parts = [part.strip().lower() for part in key.split("+") if part.strip()]
         check_selection = parts == ["ctrl", "a"] and self.uia_manager is not None
         expected_window = win32gui.GetForegroundWindow() if check_selection else 0
+        target = params.get("_expected_window")
+        if isinstance(target, int) and win32gui.GetForegroundWindow() != target:
+            return self._result(
+                "press_key", False, "Активное окно изменилось.", error="safety_gate_blocked"
+            )
         if is_hotkey:
             self.vision_agent.hotkey(*parts)
         else:
