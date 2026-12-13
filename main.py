@@ -515,6 +515,8 @@ class GupkaCommanderApp(QObject):
             self.spotlight_bar.mute_toggled_requested.connect(self._on_spotlight_mute_toggled)
         if hasattr(self.spotlight_bar, "settings_requested"):
             self.spotlight_bar.settings_requested.connect(self.open_settings_dialog)
+        if hasattr(self.spotlight_bar, "scenarios_requested"):
+            self.spotlight_bar.scenarios_requested.connect(self.open_scenarios_dialog)
         if hasattr(self.spotlight_bar, "dock_position_changed"):
             self.spotlight_bar.dock_position_changed.connect(self._on_dock_position_changed)
 

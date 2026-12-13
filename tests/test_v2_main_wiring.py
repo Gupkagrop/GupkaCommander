@@ -215,6 +215,9 @@ def test_scenario_runs_as_new_agent_task_after_dialog_closes(
             dialog.return_value.exec.side_effect = lambda: app._scenario_dialog_open
             app.tray_manager.scenarios_triggered.emit()
             start.assert_called_once_with(scenario.goal, scenario=scenario)
+            start.reset_mock()
+            app.spotlight_bar._scenarios_shortcut.activated.emit()
+            start.assert_called_once_with(scenario.goal, scenario=scenario)
         assert not app._scenario_dialog_open
         with (
             patch.object(app, "_handle_autonomous_agent", return_value="Проверено") as run,

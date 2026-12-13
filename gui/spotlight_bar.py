@@ -479,6 +479,7 @@ class SpotlightBar(QWidget):
     visibility_changed = Signal(bool)
     mute_toggled_requested = Signal(bool)
     settings_requested = Signal()
+    scenarios_requested = Signal()
     abort_requested = Signal()
     dock_position_changed = Signal(str)
 
@@ -685,6 +686,9 @@ class SpotlightBar(QWidget):
         self._history_shortcut = QShortcut(QKeySequence("Ctrl+H"), deck)
         self._history_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self._history_shortcut.activated.connect(self._on_toggle_drawer_clicked)
+        self._scenarios_shortcut = QShortcut(QKeySequence("Ctrl+Shift+S"), deck)
+        self._scenarios_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._scenarios_shortcut.activated.connect(self.scenarios_requested.emit)
         self._quick_result = QLabel(deck)
         self._quick_result.setObjectName("quickCommandResult")
         self._quick_result.setTextFormat(Qt.TextFormat.PlainText)
