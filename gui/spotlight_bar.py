@@ -481,6 +481,7 @@ class SpotlightBar(QWidget):
     settings_requested = Signal()
     scenarios_requested = Signal()
     abort_requested = Signal()
+    pause_toggled_requested = Signal()
     dock_position_changed = Signal(str)
 
     def __init__(
@@ -651,6 +652,7 @@ class SpotlightBar(QWidget):
         self._agent_mini_bar = AgentMiniBar(self._container, tokens=tokens)
         self._agent_mini_bar.setFixedHeight(48)
         self._agent_mini_bar.abort_requested.connect(self.abort_requested.emit)
+        self._agent_mini_bar.pause_toggled_requested.connect(self.pause_toggled_requested.emit)
         self._agent_mini_bar.hide()
         self._container_layout.insertWidget(0, self._agent_mini_bar)
 
@@ -1108,6 +1110,14 @@ class SpotlightBar(QWidget):
 
         self._agent_mini_bar.set_state(PoreState.IDLE)
         self.set_display_mode(DisplayMode.FULL_DECK)
+
+    def set_agent_pause_available(self, available: bool) -> None:
+        """Обновляет доступность паузы активной задачи."""
+        self._agent_mini_bar.set_pause_available(available)
+
+    def set_agent_pause_requested(self, requested: bool) -> None:
+        """Обновляет подпись кнопки паузы."""
+        self._agent_mini_bar.set_pause_requested(requested)
 
     def set_task_progress(
         self,

@@ -16,7 +16,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 import pytest
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
 from PySide6.QtGui import QEnterEvent, QHideEvent, QImage, QKeyEvent, QShowEvent
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 
 from gui.agent_widgets import (
     AgentMiniBar,
@@ -460,3 +460,26 @@ class TestAgentWidgets:
         mini.set_tokens(LIGHT_TOKENS)
         image = _render_widget_to_image(mini, 460, 48)
         assert _count_visible_pixels(image) > 100
+
+def test_pause_control_in_task_panel(qapp: QApplication) -> None:
+    from gui.spotlight_bar import SpotlightBar
+
+    bar = SpotlightBar(hide_on_focus_loss=False)
+    requested: list[bool] = []
+    stopped: list[bool] = []
+    bar.pause_toggled_requested.connect(lambda: requested.append(True))
+    bar.abort_requested.connect(lambda: stopped.append(True))
+    bar.set_task_progress(True, 1, 3, "Проверка")
+    bar.set_agent_pause_available(True)
+    button = bar.agent_mini_bar.findChild(QPushButton, "miniPauseBtn")
+    assert button is not None and button.isEnabled()
+    button.click()
+    assert requested == [True]
+    bar.set_agent_pause_requested(True)
+    assert button.text() == "Продолжить"
+    assert button.accessibleName() == "Продолжить задачу"
+    bar.agent_mini_bar.abort_button.click()
+    assert stopped == [True]
+    bar.set_agent_pause_available(False)
+    assert not button.isEnabled() and button.text() == "Пауза"
+    bar.close()

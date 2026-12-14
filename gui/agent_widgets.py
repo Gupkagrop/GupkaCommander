@@ -481,6 +481,7 @@ class AgentMiniBar(QFrame):
     """
 
     abort_requested = Signal()
+    pause_toggled_requested = Signal()
 
     def __init__(
         self,
@@ -536,6 +537,20 @@ class AgentMiniBar(QFrame):
     def abort_button(self) -> QPushButton:
         """Возвращает кнопку экстренного прерывания [Esc · Стоп]."""
         return self._abort_btn
+
+    def set_pause_available(self, available: bool) -> None:
+        """Показывает управление паузой только во время поддерживаемой задачи."""
+        self._pause_btn.setVisible(available)
+        self._pause_btn.setEnabled(available)
+        if not available:
+            self.set_pause_requested(False)
+
+    def set_pause_requested(self, requested: bool) -> None:
+        """Отражает запрошенное состояние и подпись следующего действия."""
+        label = "Продолжить" if requested else "Пауза"
+        self._pause_btn.setText(label)
+        self._pause_btn.setAccessibleName(f"{label} задачу")
+        self._pause_btn.setToolTip(f"{label} задачу")
 
     @property
     def progress_bar(self) -> QProgressBar:
@@ -610,6 +625,16 @@ class AgentMiniBar(QFrame):
         root.addWidget(self._pore)
         root.addLayout(self._build_center_column(), 1)
 
+        self._pause_btn = QPushButton("Пауза", self)
+        self._pause_btn.setObjectName("miniPauseBtn")
+        self._pause_btn.setAccessibleName("Пауза задачу")
+        self._pause_btn.setToolTip("Приостановить задачу после текущего действия")
+        self._pause_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._pause_btn.clicked.connect(self.pause_toggled_requested.emit)
+        self._pause_btn.hide()
+        self._pause_btn.setEnabled(False)
+        root.addWidget(self._pause_btn)
+
         self._abort_btn = QPushButton("Esc · Стоп", self)
         self._abort_btn.setObjectName("miniAbortBtn")
         self._abort_btn.setAccessibleName("Остановить задачу")
@@ -682,6 +707,12 @@ class AgentMiniBar(QFrame):
             "border: none; border-radius: 2px; }"
             f"QProgressBar#miniProgressBar::chunk {{ background-color: {t.sponge_ochre}; "
             "border-radius: 2px; }}"
+        )
+        self._pause_btn.setStyleSheet(
+            f"QPushButton#miniPauseBtn {{ color: {t.text}; "
+            f"background-color: {t.surface_chip}; border: 1px solid {t.accent}; "
+            "border-radius: 11px; padding: 4px 9px; font-size: 11px; font-weight: 700; }"
+            f"QPushButton#miniPauseBtn:focus {{ border: 2px solid {t.accent}; }}"
         )
         self._abort_btn.setStyleSheet(
             f"QPushButton#miniAbortBtn {{ background-color: {t.danger_soft}; "

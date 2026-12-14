@@ -506,6 +506,10 @@ class OSController:
     def window_for_closing(self, title_query: str) -> WindowIdentity | None:
         return self.window.window_for_closing(title_query)
 
+    def window_identity(self, hwnd: int) -> WindowIdentity | None:
+        """Проверяет идентичность видимого окна по дескриптору."""
+        return self.window._window_identity(hwnd)
+
     def close_confirmed_window(self, expected: WindowIdentity) -> bool:
         return self.window.close_confirmed_window(expected)
 

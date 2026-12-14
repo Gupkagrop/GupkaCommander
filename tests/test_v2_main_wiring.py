@@ -23,6 +23,7 @@ from PySide6.QtWidgets import QApplication
 
 from core.agent.react_loop import AgentStepEvent, ReActEngine
 from core.agent.scenario_store import ScenarioStore
+from core.agent.task_pause import TaskPause
 from core.app_finder import AppFinder
 from core.brain.llama_manager import LlamaServerManager
 from core.brain.llm_client import LocalLLMClient
@@ -383,6 +384,47 @@ def test_abort_requested_triggers_failsafe(qapp: QApplication, tmp_path: Path) -
     try:
         app.spotlight_bar.abort_requested.emit()
         mock_failsafe.trigger_abort.assert_called_once_with("UI stop button")
+    finally:
+        app.shutdown()
+
+
+def test_pause_signal_affects_only_the_current_task(qapp: QApplication, tmp_path: Path) -> None:
+    app, _, _, failsafe, _ = _build_app(qapp, tmp_path)
+    control = TaskPause()
+    try:
+        with patch.object(app.spotlight_bar, "set_agent_pause_requested") as show:
+            app.spotlight_bar.pause_toggled_requested.emit()
+            show.assert_not_called()
+            app._agent_pause = control
+            app.spotlight_bar.pause_toggled_requested.emit()
+            assert control.requested
+            show.assert_called_once_with(True)
+            app.spotlight_bar.pause_toggled_requested.emit()
+            assert not control.requested
+            show.assert_called_with(False)
+            failsafe.is_interrupted.return_value = True
+            app.spotlight_bar.pause_toggled_requested.emit()
+            assert show.call_count == 2
+    finally:
+        app.shutdown()
+
+
+def test_pause_restores_only_verified_target_from_own_panel(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    app, os_controller, _, _, _ = _build_app(qapp, tmp_path)
+    target = (17, 18, 19, "Test", "Документ")
+    panel = int(app.spotlight_bar.winId())
+    try:
+        with patch("main.win32gui.GetForegroundWindow", side_effect=[99, panel, panel]):
+            app._restore_paused_task_focus(target)
+            os_controller.window_identity.assert_not_called()
+            os_controller.window_identity.return_value = (*target[:4], "Другое окно")
+            app._restore_paused_task_focus(target)
+            os_controller.focus_window_handle.assert_not_called()
+            os_controller.window_identity.return_value = target
+            app._restore_paused_task_focus(target)
+            os_controller.focus_window_handle.assert_called_once_with(17)
     finally:
         app.shutdown()
 

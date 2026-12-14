@@ -29,6 +29,7 @@ from core.agent.goal_verification import (
     is_driver_check,
 )
 from core.agent.step_verifier import StateSnapshot, StepVerifier
+from core.agent.task_pause import TaskPause
 from core.agent.tool_registry import EngineType, ToolExecutionResult, ToolRegistry
 from core.brain.llm_client import LocalLLMClient, strip_thinking_tags
 from core.browser.cdp_bridge import BrowserCDPBridge
@@ -176,6 +177,8 @@ class _RunContext:
     named_window_title: str = ""
     expected_clicks: int = 0
     scenario_hints: tuple[str, ...] = ()
+    pause_control: TaskPause | None = None
+    pause_revision: int = 0
     text_readback: tuple[int, GoalEvidence] | None = None
 
     def readout_due(self) -> bool:
@@ -206,6 +209,10 @@ class _Observation:
     foreground_id: int | None = None
     evidence: tuple[GoalEvidence, ...] = ()
     uia_rows: tuple[str, ...] = ()
+
+
+class _PauseFocusError(Exception):
+    """Целевое окно изменилось за время паузы."""
 
 
 class ReActEngine:
@@ -643,6 +650,13 @@ class ReActEngine:
                 engine,
                 error="safety_gate_blocked",
             ), False
+        if (
+            context.pause_control
+            and context.pause_control.snapshot()[1] != context.pause_revision
+        ):
+            return ToolExecutionResult(
+                tool_name, False, "Пауза перед действием.", engine, error="pause_requested"
+            ), False
         action_start = time.perf_counter()
         if self.checkpoint_store is not None and context.checkpoint_id is not None:
             self.checkpoint_store.pending(context.checkpoint_id)
@@ -961,6 +975,11 @@ class ReActEngine:
         goal: str = "",
     ) -> _Outcome | None:
         for batch_pos, action in enumerate(actions[: self.max_speculative_batch]):
+            if (
+                context.pause_control
+                and context.pause_control.snapshot()[1] != context.pause_revision
+            ):
+                break
             self._check_budget(context)
             tool = str(action.get("tool", "")).strip()
             raw_params = action.get("parameters", {})
@@ -1014,6 +1033,8 @@ class ReActEngine:
             )
             if result.success and tool in {"open_application", "open_url", "window_control"}:
                 context.visual_focus = None
+            if result.error == "pause_requested":
+                break
             if result.error == "safety_gate_blocked":
                 return _Outcome("blocked", result.output)
             if tool == "type_text" and result.success and result.evidence and expected_focus:
@@ -1129,6 +1150,7 @@ class ReActEngine:
         if goal.casefold().startswith(("в окне", "внутри")):
             body, context.named_window_title = IntentRouter.extract_window_context(goal)
             context.expected_clicks = self._ordered_button_count(body)
+        self._wait_for_pause(context, 1, callback)
         title = context.named_window_title
         target = self._named_window(title) if title else None
         if context.named_window_title and target is None:
@@ -1143,6 +1165,7 @@ class ReActEngine:
                 "Проверяй текущее состояние и запрашивай подтверждения заново.\n" + hints
             )
         for step_idx in range(1, 2 * context.max_steps + 1):
+            self._wait_for_pause(context, step_idx, callback)
             if (
                 step_idx > context.max_steps and not context.extended
             ) or time.monotonic() >= context.deadline:
@@ -1176,6 +1199,10 @@ class ReActEngine:
                 return _Outcome("blocked", "Активное окно изменилось. Продолжение остановлено.")
             if obs.image_b64 is not None:
                 context.visual_focus = obs.foreground_id
+            if context.pause_control and obs.foreground_id:
+                context.pause_control.capture_target(
+                    self.tool_registry.os_controller.window_identity(obs.foreground_id)
+                )
             context.record("observation", started)
             context.app_context = obs.app_context
             if step_idx == 1 and context.resumed_steps:
@@ -1201,8 +1228,39 @@ class ReActEngine:
             if outcome is not None:
                 return outcome
             if not actions:
+                if (
+                    context.pause_control
+                    and context.pause_control.snapshot()[1] != context.pause_revision
+                ):
+                    continue
                 break
         return self._blocked_outcome(context)
+
+    def _wait_for_pause(
+        self, context: _RunContext, step: int, callback: Callable[[AgentStepEvent], None] | None
+    ) -> None:
+        control = context.pause_control
+        if control is None:
+            return
+        paused, revision = control.snapshot()
+        if paused:
+            started = time.monotonic()
+            self._emit_event(
+                callback, AgentStepEvent(step, context.max_steps, "LLM", "Пауза", "running")
+            )
+            while paused:
+                self.step_verifier.check_failsafe()
+                time.sleep(0.04)
+                paused, revision = control.snapshot()
+            context.deadline += time.monotonic() - started
+            self.step_verifier.check_failsafe()
+            target = control.target
+            if target is not None and (
+                self.step_verifier.foreground_id() != target[0]
+                or self.tool_registry.os_controller.window_identity(target[0]) != target
+            ):
+                raise _PauseFocusError("Окно изменилось во время паузы. Запустите задачу снова.")
+        context.pause_revision = revision
 
     def _named_window(self, title: str) -> int | None:
         """Принимает только одно окно с точным заголовком из команды."""
@@ -1339,6 +1397,7 @@ class ReActEngine:
         resume_id: str | None = None,
         resume_confirmed: bool = False,
         scenario_hints: tuple[str, ...] = (),
+        pause_control: TaskPause | None = None,
     ) -> ReActRunResult:
         """Запускает цикл действий и формирует проверяемый итог."""
         clean_goal = goal.strip()
@@ -1346,6 +1405,7 @@ class ReActEngine:
         self.step_verifier.reset()
         context = _RunContext(time.monotonic() + self.budget_seconds, self.max_steps, on_timing)
         context.scenario_hints = scenario_hints
+        context.pause_control = pause_control
         try:
             if resume_id is not None:
                 if (
@@ -1387,6 +1447,8 @@ class ReActEngine:
             outcome = self._blocked_outcome(context)
         except _UnverifiedCheckpointError:
             outcome = _Outcome("blocked", "Результат действия не подтверждён; повтор заблокирован.")
+        except _PauseFocusError as exc:
+            outcome = _Outcome("blocked", str(exc))
         except _CheckpointResumeError as exc:
             outcome = _Outcome("blocked", str(exc))
         except (OSError, ValueError, sqlite3.Error) as exc:

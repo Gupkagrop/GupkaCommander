@@ -27,6 +27,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
+import win32gui  # type: ignore[import-untyped]
 from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
@@ -36,6 +37,7 @@ from core.agent.checkpoint_store import CheckpointStore
 from core.agent.react_loop import AgentStepEvent, ReActEngine
 from core.agent.scenario_store import Scenario, ScenarioStore
 from core.agent.step_verifier import StepVerifier
+from core.agent.task_pause import TaskPause
 from core.agent.tool_registry import ToolRegistry
 from core.app_finder import AppFinder, AppInfo
 from core.brain.llama_manager import LlamaServerManager
@@ -137,6 +139,7 @@ class VoiceBridge(QObject):
     compact_history = Signal(str, str, str)
     agent_step_received = Signal(object)
     agent_progress_changed = Signal(bool, int, int, str, str)
+    agent_pause_available = Signal(bool)
     context_chips_refresh_requested = Signal()
 
 
@@ -266,6 +269,7 @@ class GupkaCommanderApp(QObject):
             else None
         )
         self._task_trace: TaskTrace | None = None
+        self._agent_pause: TaskPause | None = None
         self._pending_apps: list[AppInfo] = []
         self._compact_task = False
         self._task_goal = ""
@@ -499,6 +503,7 @@ class GupkaCommanderApp(QObject):
         self.voice_bridge.stream_card_finished.connect(self._ui_finish_stream_card)
         self.voice_bridge.agent_step_received.connect(self._ui_on_agent_step)
         self.voice_bridge.agent_progress_changed.connect(self._ui_on_agent_progress)
+        self.voice_bridge.agent_pause_available.connect(self._ui_on_agent_pause_available)
         self.voice_bridge.context_chips_refresh_requested.connect(self._refresh_context_chips)
 
         if isinstance(self.spotlight_bar, SpotlightBar):
@@ -511,6 +516,8 @@ class GupkaCommanderApp(QObject):
         self.spotlight_bar.command_submitted.connect(self._handle_submitted_command)
         if hasattr(self.spotlight_bar, "abort_requested"):
             self.spotlight_bar.abort_requested.connect(self._on_agent_abort_requested)
+        if hasattr(self.spotlight_bar, "pause_toggled_requested"):
+            self.spotlight_bar.pause_toggled_requested.connect(self._on_agent_pause_toggled)
         if hasattr(self.spotlight_bar, "mute_toggled_requested"):
             self.spotlight_bar.mute_toggled_requested.connect(self._on_spotlight_mute_toggled)
         if hasattr(self.spotlight_bar, "settings_requested"):
@@ -702,6 +709,28 @@ class GupkaCommanderApp(QObject):
             self._stop_aborted_audio()
         except Exception as exc:
             logger.warning("Не удалось инициировать прерывание из UI: %s", exc)
+
+    def _on_agent_pause_toggled(self) -> None:
+        """Меняет запрос паузы только у текущей задачи."""
+        with self._execution_lock:
+            control = self._agent_pause
+            if control is None or self.failsafe_monitor.is_interrupted() is True:
+                return
+            if control.requested:
+                self._restore_paused_task_focus(control.target)
+            requested = control.toggle()
+        self.spotlight_bar.set_agent_pause_requested(requested)
+
+    def _restore_paused_task_focus(self, target: WindowIdentity | None) -> None:
+        if target is None or win32gui.GetForegroundWindow() != int(self.spotlight_bar.winId()):
+            return
+        if self.os_controller.window_identity(target[0]) == target:
+            self.os_controller.focus_window_handle(target[0])
+
+    def _ui_on_agent_pause_available(self, available: bool) -> None:
+        """Обновляет состояние кнопки паузы в потоке интерфейса."""
+        if hasattr(self.spotlight_bar, "set_agent_pause_available"):
+            self.spotlight_bar.set_agent_pause_available(available)
 
     def _stop_aborted_audio(self) -> None:
         interrupted = self.failsafe_monitor.is_interrupted() is True
@@ -1299,6 +1328,11 @@ class GupkaCommanderApp(QObject):
             if type(engine) is ReActEngine and (
                 self._task_trace or resume_id or scenario_hints is not None
             ):
+                pause = TaskPause() if self._async_execution and not is_driver_check(text) else None
+                if pause is not None:
+                    with self._execution_lock:
+                        self._agent_pause = pause
+                    self.voice_bridge.agent_pause_available.emit(True)
                 result = engine.run_task(
                     text,
                     on_step_event=self._emit_agent_step,
@@ -1306,6 +1340,7 @@ class GupkaCommanderApp(QObject):
                     resume_id=resume_id,
                     resume_confirmed=resume_id is not None,
                     scenario_hints=scenario_hints or (),
+                    pause_control=pause,
                 )
                 if result.status == "succeeded" and result.evidence and result.steps:
                     self._scenario_candidate = (text, result.steps)
@@ -1316,6 +1351,9 @@ class GupkaCommanderApp(QObject):
                 return result.summary
             return engine.run(text, on_step_event=self._emit_agent_step)
         finally:
+            with self._execution_lock:
+                self._agent_pause = None
+            self.voice_bridge.agent_pause_available.emit(False)
             self._emit_agent_inactive()
 
     def _handle_memory_intent(self, params: dict[str, Any] | RouteResult) -> str:
