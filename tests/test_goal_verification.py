@@ -300,6 +300,28 @@ def test_coordinate_click_requires_an_available_frame() -> None:
     assert not engine._can_act("click_screen", {}, obs, _RunContext(time.monotonic() + 5, 2), 0)
 
 
+def test_confirmed_uia_input_is_not_replayed_after_a_read_only_step() -> None:
+    verifier = MagicMock()
+    verifier.foreground_id.return_value = 11
+    engine = ReActEngine(MagicMock(), MagicMock(), step_verifier=verifier)
+    obs = _Observation(MonitorInfo(1, 0, 0, 100, 100), "", "", foreground_id=11)
+    params = {"element_name": "Название", "text": "Результат"}
+    tool = "type_into_ui_element"
+    previous = {
+        "tool": tool, "params": params, "foreground_after": 11,
+        "verified_input": True, "success": True,
+    }
+    context = _RunContext(
+        time.monotonic() + 5, 2, steps=[previous, {"tool": "inspect_ui_elements"}]
+    )
+
+    assert not engine._can_act(tool, params, obs, context, 0)
+    assert "уже подтверждён" in context.hint
+    assert engine._can_act(tool, {**params, "element_name": "Описание"}, obs, context, 0)
+    verifier.foreground_id.return_value = obs.foreground_id = 22
+    assert engine._can_act(tool, params, obs, context, 0)
+
+
 def test_visual_task_stops_before_observing_a_different_window() -> None:
     verifier = MagicMock()
     verifier.foreground_id.return_value = 22

@@ -692,6 +692,9 @@ class ReActEngine:
                 "duration_ms": elapsed,
                 "state_changed": verification.state_changed,
                 "foreground_after": after.foreground_id,
+                "verified_input": (
+                    result.evidence is not None and tool_name == "type_into_ui_element"
+                ),
                 "progress": (
                     result.success
                     and bool(
@@ -1118,6 +1121,26 @@ class ReActEngine:
         if self._target_bound(tool) and self._focus_changed(obs):
             context.hint = "Активное окно изменилось. Проверь цель на новом наблюдении."
             return False
+        if tool == "type_into_ui_element" and obs.foreground_id is not None:
+            previous: dict[str, Any] = next(
+                (
+                    step for step in reversed(context.steps)
+                    if step.get("tool") not in _READ_ONLY_TOOLS
+                ),
+                {},
+            )
+            if (
+                previous.get("verified_input") is True
+                and previous.get("success") is True
+                and previous.get("tool") == tool
+                and previous.get("params") == params
+                and previous.get("foreground_after") == obs.foreground_id
+            ):
+                context.hint = (
+                    "Ввод в это поле уже подтверждён. Прочитай результат "
+                    "или выполни следующий шаг."
+                )
+                return False
         if (
             context.named_window_title
             and tool in {"click_ui_element", "type_into_ui_element", "inspect_ui_elements"}
