@@ -306,6 +306,7 @@ class GupkaCommanderApp(QObject):
         self.enable_voice = enable_voice
         self.voice_pipeline = voice_pipeline or VoicePipeline.from_settings(
             on_tagged_transcription=self.voice_bridge.tagged_transcription_received.emit,
+            on_wake_detected=lambda: self.voice_bridge.quick_result.emit("Слушаю одну команду"),
             on_state_changed=self._on_voice_state_changed,
             on_audio_level=self._on_audio_level,
             echo_guard=True,
@@ -690,6 +691,8 @@ class GupkaCommanderApp(QObject):
         voice_mode = "Голос" if voice_active else "Без звука"
         if voice_active and getattr(self.voice_pipeline, "push_to_talk", False) is True:
             voice_mode = "По клавише"
+        if voice_active and getattr(self.voice_pipeline, "wake_phrase_enabled", False) is True:
+            voice_mode = "По фразе или клавише" if voice_mode == "По клавише" else "По фразе"
 
         try:
             self.spotlight_bar.update_context_chips(
@@ -2592,6 +2595,9 @@ def parse_arguments() -> argparse.Namespace:
         help="Использовать английские фразы при приёмке микрофона",
     )
     parser.add_argument(
+        "--benchmark-voice-wake", action="store_true", help="Приёмка активации ключевой фразой"
+    )
+    parser.add_argument(
         "--diagnostics", type=Path, metavar="JSON", help="Записать диагностику сборки и профиля"
     )
     return parser.parse_args()
@@ -2667,7 +2673,11 @@ def main() -> int:
         from scripts.benchmark_voice import run_voice_benchmark
 
         return run_voice_benchmark(
-            app, args.benchmark_voice, GupkaCommanderApp, english=args.benchmark_voice_english
+            app,
+            args.benchmark_voice,
+            GupkaCommanderApp,
+            english=args.benchmark_voice_english,
+            wake_phrase=args.benchmark_voice_wake,
         )
     if args.diagnostics:
         from core.diagnostics import capture_diagnostics

@@ -263,7 +263,10 @@ class TestSettingsDialogGUI:
         dlg = SettingsDialog(settings_path=settings_path, dep_manager=dep_mgr)
         assert dlg.vad_threshold_spin.value() == pytest.approx(0.45)
         assert dlg.silence_ms_spin.value() == 500
+        assert not dlg.wake_phrase_check.isChecked()
 
+        dlg.wake_phrase_check.setChecked(True)
+        dlg.push_to_talk_check.setChecked(True)
         dlg.vad_threshold_spin.setValue(0.65)
         dlg.silence_ms_spin.setValue(750)
         dlg.shake_threshold_spin.setValue(450)
@@ -272,6 +275,8 @@ class TestSettingsDialogGUI:
 
         saved = dlg.save_settings()
         assert saved["custom_flag"] == "keep_me"
+        assert saved["audio"]["wake_phrase_enabled"] is True
+        assert saved["audio"]["push_to_talk"] is True
         assert saved["audio"]["vad_threshold"] == pytest.approx(0.65)
         assert saved["audio"]["silence_duration_ms"] == 750
         assert saved["system"]["mouse_failsafe"]["shake_threshold_pixels"] == 450

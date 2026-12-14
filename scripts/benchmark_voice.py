@@ -238,16 +238,27 @@ def run_voice_benchmark(
     controller_type: type[GupkaCommanderApp],
     *,
     english: bool = False,
+    wake_phrase: bool = False,
 ) -> int:
     """Сохраняет измеренные результаты; отсутствие речи считается ошибкой."""
     settings_path = get_config_path("settings.json")
-    pipeline = (
-        VoicePipeline.from_settings(settings_path=settings_path, stt_language="en")
-        if english
-        else VoicePipeline.from_settings(settings_path=settings_path)
-    )
+    if wake_phrase:
+        pipeline = VoicePipeline.from_settings(
+            settings_path=settings_path,
+            stt_language="en" if english else "ru",
+            wake_phrase_enabled=True,
+            push_to_talk=False,
+        )
+    else:
+        options = {"stt_language": "en"} if english else {}
+        pipeline = VoicePipeline.from_settings(
+            settings_path=settings_path, wake_phrase_enabled=False, **options
+        )
     samples: list[dict[str, object]] = []
     cases = english_corpus() if english else corpus()
+    if wake_phrase:
+        prefix = "Commander, listen" if english else "Губка, слушай"
+        cases = [VoiceCase(case.button, f"{prefix}, {case.phrase}", case.kind) for case in cases]
     error: str | None = None
     with TemporaryDirectory(prefix="gupka-voice-acceptance-") as data:
         controller = _create_fixture_controller(app, controller_type, data)
@@ -273,7 +284,11 @@ def run_voice_benchmark(
             {
                 "source": "microphone",
                 "corpus": "english" if english else "russian",
-                "activation": "prompt_confirmation" if pipeline.push_to_talk else "vad",
+                "activation": (
+                    "wake_phrase"
+                    if wake_phrase
+                    else "prompt_confirmation" if pipeline.push_to_talk else "vad"
+                ),
                 "passed": passed,
                 "error": error,
                 "successful": sum(row["passed"] is True for row in samples),
@@ -294,9 +309,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--english", action="store_true")
+    parser.add_argument("--wake-phrase", action="store_true")
     args = parser.parse_args()
     return run_voice_benchmark(
-        QApplication([]), args.output, GupkaCommanderApp, english=args.english
+        QApplication([]), args.output, GupkaCommanderApp,
+        english=args.english, wake_phrase=args.wake_phrase,
     )
 
 

@@ -19,6 +19,7 @@
   },
   "audio": {
     "push_to_talk": false,
+    "wake_phrase_enabled": false,
     "sample_rate": 16000,
     "vad_threshold": 0.5,
     "silence_duration_ms": 600,

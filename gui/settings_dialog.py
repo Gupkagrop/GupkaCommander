@@ -182,6 +182,7 @@ def _default_settings() -> dict[str, Any]:
             },
         },
         "audio": {
+            "wake_phrase_enabled": False,
             "sample_rate": 16000,
             "vad_threshold": 0.5,
             "silence_duration_ms": 600,
@@ -474,6 +475,14 @@ class SettingsDialog(QDialog):
         self.push_to_talk_check = QCheckBox("Одна фраза после Ctrl+Shift+Space", card)
         self.push_to_talk_check.setChecked(audio_cfg.get("push_to_talk") is True)
         form.addRow("Ввод по клавише:", self.push_to_talk_check)
+
+        self.wake_phrase_check = QCheckBox("«Губка, слушай» / «Commander, listen»", card)
+        self.wake_phrase_check.setChecked(audio_cfg.get("wake_phrase_enabled") is True)
+        self.wake_phrase_check.setToolTip(
+            "Микрофон слушает речь, а локальное распознавание проверяет ключевую фразу. "
+            "Если включён ввод по клавише, Ctrl+Shift+Space работает независимо."
+        )
+        form.addRow("Активация фразой:", self.wake_phrase_check)
         self.vad_threshold_spin = QDoubleSpinBox(card)
         self.vad_threshold_spin.setRange(0.10, 0.95)
         self.vad_threshold_spin.setSingleStep(0.05)
@@ -677,6 +686,7 @@ class SettingsDialog(QDialog):
 
         self._data["audio"]["vad_threshold"] = round(float(self.vad_threshold_spin.value()), 2)
         self._data["audio"]["push_to_talk"] = self.push_to_talk_check.isChecked()
+        self._data["audio"]["wake_phrase_enabled"] = self.wake_phrase_check.isChecked()
         self._data["audio"]["silence_duration_ms"] = int(self.silence_ms_spin.value())
         self._data["system"]["mouse_failsafe"]["shake_threshold_pixels"] = int(
             self.shake_threshold_spin.value()
