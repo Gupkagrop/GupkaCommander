@@ -773,12 +773,20 @@ class LocalLLMClient:
                 return False
             if self.dialect == "ollama":
                 models = resp.json().get("data", [])
+                expected = self._ollama_tag(self.model_name)
                 return any(
-                    item.get("id") == self.model_name for item in models if isinstance(item, dict)
+                    self._ollama_tag(item["id"]) == expected
+                    for item in models
+                    if isinstance(item, dict) and isinstance(item.get("id"), str)
                 )
             return True
         except (requests.RequestException, ValueError, AttributeError, TypeError):
             return False
+
+    @staticmethod
+    def _ollama_tag(name: str) -> str:
+        """Добавляет тег Ollama по умолчанию, учитывая порт реестра."""
+        return name if ":" in name.rsplit("/", 1)[-1] else f"{name}:latest"
 
     @staticmethod
     def _build_messages(
@@ -802,10 +810,12 @@ class LocalLLMClient:
         payload: dict[str, Any],
         enable_thinking: bool | None,
     ) -> None:
-        """Добавляет chat_template_kwargs для отключения thinking-режима Qwen3.5."""
+        """Передаёт отключение рассуждений в формате локального движка."""
         use_thinking: bool = self.enable_thinking if enable_thinking is None else enable_thinking
         if not use_thinking and self.dialect == "llama":
             payload["chat_template_kwargs"] = {"enable_thinking": False}
+        if not use_thinking and self.dialect == "ollama":
+            payload["reasoning_effort"] = "none"
 
     def generate_response(
         self,

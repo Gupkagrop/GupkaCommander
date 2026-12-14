@@ -423,6 +423,7 @@ def test_ollama_chat_and_planner_use_compatible_payload() -> None:
     assert payload["model"] == "qwen3:4b"
     assert payload["stream"] is True
     assert "chat_template_kwargs" not in payload
+    assert payload["reasoning_effort"] == "none"
     response.json.return_value = {
         "choices": [
             {
@@ -465,6 +466,10 @@ def test_ollama_text_only_omits_image_and_checks_selected_model() -> None:
     response.json.return_value = {"data": [{"id": "test"}]}
     session.get.return_value = response
     assert client.is_healthy()
+    response.json.return_value = {"data": [{"id": "test:latest"}]}
+    assert client.is_healthy()
+    response.json.return_value = {"data": [{"id": "test:other"}]}
+    assert not client.is_healthy()
     response.json.return_value = {"data": [{"id": "other"}]}
     assert not client.is_healthy()
     response.json.return_value = {"choices": []}
