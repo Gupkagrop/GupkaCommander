@@ -2598,6 +2598,9 @@ def parse_arguments() -> argparse.Namespace:
         "--benchmark-voice-wake", action="store_true", help="Приёмка активации ключевой фразой"
     )
     parser.add_argument(
+        "--benchmark-voice-auto", action="store_true", help="Приёмка автоопределения языка речи"
+    )
+    parser.add_argument(
         "--diagnostics", type=Path, metavar="JSON", help="Записать диагностику сборки и профиля"
     )
     return parser.parse_args()
@@ -2678,6 +2681,7 @@ def main() -> int:
             GupkaCommanderApp,
             english=args.benchmark_voice_english,
             wake_phrase=args.benchmark_voice_wake,
+            auto_language=args.benchmark_voice_auto,
         )
     if args.diagnostics:
         from core.diagnostics import capture_diagnostics

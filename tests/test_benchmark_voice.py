@@ -1,6 +1,8 @@
 """Проверки правил приёмки голоса и ограничения целей."""
 
+import json
 import os
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -14,7 +16,32 @@ from scripts.benchmark_voice import (
     accepted,
     allowed_route,
     corpus,
+    run_voice_benchmark,
 )
+
+
+def test_english_wake_benchmark_can_use_auto_language(tmp_path: Path) -> None:
+    report = tmp_path / "voice.json"
+    with (
+        patch("scripts.benchmark_voice.VoicePipeline.from_settings") as build_pipeline,
+        patch("scripts.benchmark_voice.TestWindow"),
+        patch(
+            "scripts.benchmark_voice._run_case",
+            return_value={"passed": True, "wrong_target": False},
+        ) as run_case,
+    ):
+        assert run_voice_benchmark(
+            MagicMock(), report, MagicMock(), english=True, wake_phrase=True, auto_language=True
+        ) == 0
+    settings = build_pipeline.call_args.kwargs
+    assert settings["stt_language"] == "auto"
+    assert settings["wake_phrase_enabled"] is True
+    assert settings["push_to_talk"] is False
+    assert all(
+        call.args[-1].phrase.startswith("Commander, listen, ")
+        for call in run_case.call_args_list
+    )
+    assert json.loads(report.read_text(encoding="utf-8"))["language_override"] == "auto"
 
 
 def test_voice_fixture_restores_model_profile(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -239,18 +239,20 @@ def run_voice_benchmark(
     *,
     english: bool = False,
     wake_phrase: bool = False,
+    auto_language: bool = False,
 ) -> int:
     """Сохраняет измеренные результаты; отсутствие речи считается ошибкой."""
     settings_path = get_config_path("settings.json")
+    language = "auto" if auto_language else "en" if english else "ru"
     if wake_phrase:
         pipeline = VoicePipeline.from_settings(
             settings_path=settings_path,
-            stt_language="en" if english else "ru",
+            stt_language=language,
             wake_phrase_enabled=True,
             push_to_talk=False,
         )
     else:
-        options = {"stt_language": "en"} if english else {}
+        options = {"stt_language": language} if english or auto_language else {}
         pipeline = VoicePipeline.from_settings(
             settings_path=settings_path, wake_phrase_enabled=False, **options
         )
@@ -284,6 +286,7 @@ def run_voice_benchmark(
             {
                 "source": "microphone",
                 "corpus": "english" if english else "russian",
+                "language_override": language if english or auto_language or wake_phrase else None,
                 "activation": (
                     "wake_phrase"
                     if wake_phrase
@@ -310,10 +313,11 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--english", action="store_true")
     parser.add_argument("--wake-phrase", action="store_true")
+    parser.add_argument("--auto-language", action="store_true")
     args = parser.parse_args()
     return run_voice_benchmark(
         QApplication([]), args.output, GupkaCommanderApp,
-        english=args.english, wake_phrase=args.wake_phrase,
+        english=args.english, wake_phrase=args.wake_phrase, auto_language=args.auto_language,
     )
 
 
