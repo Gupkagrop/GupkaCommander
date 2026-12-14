@@ -1301,8 +1301,9 @@ class ReActEngine:
         return True
 
     @staticmethod
-    def _blocked_outcome(context: _RunContext) -> _Outcome:
-        summary = "Не удалось подтвердить выполнение задачи."
+    def _blocked_outcome(
+        context: _RunContext, summary: str = "Не удалось подтвердить выполнение задачи."
+    ) -> _Outcome:
         if context.steps:
             last_step = context.steps[-1]
             output = strip_thinking_tags(str(last_step.get("output", ""))).strip()
@@ -1447,7 +1448,9 @@ class ReActEngine:
             outcome = self._blocked_outcome(context)
         except _UnverifiedCheckpointError:
             outcome = _Outcome("blocked", "Результат действия не подтверждён; повтор заблокирован.")
-        except (_PauseFocusError, _CheckpointResumeError, PlannerUnavailableError) as exc:
+        except PlannerUnavailableError as exc:
+            outcome = self._blocked_outcome(context, str(exc))
+        except (_PauseFocusError, _CheckpointResumeError) as exc:
             outcome = _Outcome("blocked", str(exc))
         except (OSError, ValueError, sqlite3.Error) as exc:
             logger.warning("Ошибка контрольной точки: %s", exc)

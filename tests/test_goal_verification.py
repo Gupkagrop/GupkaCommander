@@ -9,7 +9,8 @@ from core.agent.goal_verification import GoalEvidence, driver_status, find_app_w
 from core.agent.react_loop import ReActEngine, _Observation, _RunContext
 from core.agent.scenario_store import ScenarioStore
 from core.agent.step_verifier import StateSnapshot, VerificationResult
-from core.agent.tool_registry import ToolRegistry
+from core.agent.tool_registry import ToolExecutionResult, ToolRegistry
+from core.brain.llm_client import PlannerUnavailableError
 from core.vision.monitor_manager import MonitorInfo
 from core.vision.screen_capture import ScreenFrame
 
@@ -139,6 +140,32 @@ def test_scenario_runs_request_fresh_consent_for_the_current_window(tmp_path: Pa
     assert first.checkpoint_id != second.checkpoint_id
     assert confirm.call_count == 2
     controller.close_confirmed_window.assert_not_called()
+
+
+def test_planner_http_error_retains_verified_step(tmp_path: Path) -> None:
+    store = CheckpointStore(tmp_path / "checkpoints.db")
+    tools = MagicMock()
+    tools.execute.return_value = ToolExecutionResult("press_key", True, "Текст выделен.", "UIA")
+    verifier = MagicMock()
+    verifier.foreground_id.return_value = 123
+    verifier.verify_step.return_value = VerificationResult(True, True, True)
+    engine = ReActEngine(MagicMock(), tools, step_verifier=verifier, checkpoint_store=store)
+    obs = _Observation(MonitorInfo(1, 0, 0, 100, 100), "Документ", "", foreground_id=123)
+    plan = [{"tool": "press_key", "parameters": {"key": "ctrl+a"}}]
+    with (
+        patch.object(engine, "_observe", return_value=obs),
+        patch.object(engine, "_snapshot", return_value=StateSnapshot(foreground_id=123)),
+        patch.object(
+            engine, "_plan_step_actions", side_effect=[plan, PlannerUnavailableError("HTTP 500")]
+        ),
+    ):
+        result = engine.run_task("Выдели текст и введи новое значение")
+    assert result.status == "blocked" and result.evidence is None
+    assert "HTTP 500" in result.summary and "Текст выделен." in result.summary
+    tools.execute.assert_called_once()
+    checkpoint = store.latest_unfinished()
+    assert checkpoint is not None and checkpoint.state == "ready"
+    assert [step["tool"] for step in checkpoint.steps] == ["press_key"]
 
 
 def test_hybrid_vision_requires_current_window_and_never_sends_memory() -> None:
