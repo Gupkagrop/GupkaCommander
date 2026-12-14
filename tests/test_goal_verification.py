@@ -74,7 +74,11 @@ def test_driver_tab_with_notification_uses_exact_accessible_name() -> None:
     tab = "Драйверы, has notification"
     uia = MagicMock()
     uia.inspect_window_elements.side_effect = [
-        [{"name": tab}],
+        [
+            {"name": "Драйверы", "control_type": "TextControl"},
+            {"name": "Драйверы", "control_type": "ButtonControl", "is_offscreen": True},
+            {"name": tab, "control_type": "ButtonControl"},
+        ],
         [{"name": "Доступно обновление"}],
     ]
     failsafe = MagicMock()
@@ -83,7 +87,7 @@ def test_driver_tab_with_notification_uses_exact_accessible_name() -> None:
     outcome = engine._read_driver_window(42, _RunContext(time.monotonic() + 5, 2))
     assert outcome.status == "succeeded"
     assert outcome.evidence is not None
-    uia.click_exact_element.assert_called_once_with(42, tab)
+    uia.click_exact_element.assert_called_once_with(42, tab, control_type="button")
 
 
 def test_visual_finish_requires_matching_line_from_separate_read() -> None:

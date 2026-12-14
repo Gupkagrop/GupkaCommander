@@ -1331,7 +1331,7 @@ class ReActEngine:
                 return _Outcome("blocked", "NVIDIA App не найдено среди установленных приложений.")
             self._check_budget(context)
             self.tool_registry.execute("open_application", {"app_name": "NVIDIA App"})
-            startup_deadline = min(context.deadline, time.monotonic() + 10.0)
+            startup_deadline = min(context.deadline, time.monotonic() + 15.0)
             while window is None and time.monotonic() < startup_deadline:
                 self.failsafe_monitor.abort_event.wait(0.2)
                 self._check_budget(context)
@@ -1345,35 +1345,36 @@ class ReActEngine:
         uia = self.uia_manager
         if uia is None:
             return _Outcome("blocked", "Служба чтения интерфейса Windows недоступна.")
-        deadline = min(context.deadline, time.monotonic() + 6)
-        navigated = False
+        deadline = min(context.deadline, time.monotonic() + 15.0)
+        attempted: set[tuple[str, bool]] = set()
         while time.monotonic() < deadline:
             self._check_budget(context)
             started = time.perf_counter()
             elements = uia.inspect_window_elements(hwnd=hwnd, max_depth=12, interactive_only=False)
             context.record("observation", started)
-            labels = [
-                label
-                for item in elements
-                if not item.get("is_offscreen", False)
-                and isinstance(label := item.get("name"), str)
-                and label.strip()
-            ]
+            self._check_budget(context)
+            visible = [item for item in elements if not item.get("is_offscreen", False)]
+            labels = [label for item in visible if isinstance(label := item.get("name"), str)]
             evidence = driver_status(labels)
             if evidence is not None:
                 return _Outcome("succeeded", evidence.detail, evidence)
-            if not navigated:
-                tab = next(
-                    (label for label in labels if label.strip().casefold() in _DRIVER_TAB_NAMES), ""
-                )
-                if tab:
-                    self._check_budget(context)
-                    foreground_before = self.step_verifier.foreground_id()
-                    clicked = uia.click_exact_element(hwnd, tab)
-                    # Первое нажатие в фоновом окне может только перевести в него фокус.
-                    navigated = clicked and not (
-                        foreground_before != hwnd and self.step_verifier.foreground_id() == hwnd
-                    )
+            tab = next(
+                (
+                    label
+                    for item in visible
+                    if item.get("control_type") == "ButtonControl"
+                    and item.get("is_enabled", True)
+                    and isinstance(label := item.get("name"), str)
+                    and label.strip().casefold() in _DRIVER_TAB_NAMES
+                ),
+                "",
+            )
+            foreground = self.step_verifier.foreground_id() == hwnd
+            attempt = (tab, foreground)
+            if tab and attempt not in attempted:
+                self._check_budget(context)
+                attempted.add(attempt)
+                uia.click_exact_element(hwnd, tab, control_type="button")
             self.failsafe_monitor.abort_event.wait(0.25)
         return _Outcome(
             "blocked", "NVIDIA App открыто, но статус на вкладке «Драйверы» прочитать не удалось."

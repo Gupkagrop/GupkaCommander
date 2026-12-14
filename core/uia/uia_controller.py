@@ -615,7 +615,9 @@ class UIAutomationManager:
             logger.debug("Не удалось однозначно определить цель подтверждения: %s", exc)
             return None
 
-    def click_exact_element(self, hwnd: int, element_name: str) -> bool:
+    def click_exact_element(
+        self, hwnd: int, element_name: str, *, control_type: str | None = None
+    ) -> bool:
         """Нажимает элемент с точным именем в заданном окне."""
         self.monitor.check_abort()
         try:
@@ -625,7 +627,7 @@ class UIAutomationManager:
             return False
         if window is None:
             return False
-        ctrl = self._find_target_element(window, element_name, exact=True)
+        ctrl = self._find_target_element(window, element_name, control_type, exact=True)
         if ctrl is None:
             return False
         self.monitor.check_abort()
