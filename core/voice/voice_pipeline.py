@@ -621,8 +621,12 @@ class VoicePipeline:
         with self._state_lock:
             if not self.push_to_talk or self._is_muted or not self.is_running():
                 return False
+            # Сохраняем защиту от хвоста эха, даже если звук уже остановлен.
+            self._is_echo_suppressed()
+            self.stop_speaking()
             self.audio_capture.clear()
             self._ptt_generation += 1
+            self._wake_until = 0.0
             self._ptt_until = time.monotonic() + 15
             return True
 

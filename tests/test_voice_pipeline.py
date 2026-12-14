@@ -100,6 +100,41 @@ def test_push_to_talk_admits_one_phrase() -> None:
         pipeline.stop()
 
 
+def test_push_to_talk_interrupts_playback_and_accepts_new_command() -> None:
+    capture = MockAudioCapture()
+    vad = MockVADDetector()
+    synth = MockSynthesizer()
+    receiver = MagicMock()
+    pipeline = VoicePipeline(
+        audio_capture=capture,
+        vad_detector=vad,
+        transcriber=MockTranscriber(return_text="Новая команда"),
+        synthesizer=synth,
+        push_to_talk=True,
+        wake_phrase_enabled=True,
+        echo_tail_seconds=0,
+        on_transcription=receiver,
+    )
+    pipeline.start()
+    try:
+        pipeline.speak("Старый ответ")
+        assert synth.is_speaking()
+        assert pipeline.arm_voice_capture()
+        assert not synth.is_speaking()
+        assert pipeline.state == PipelineState.IDLE
+        time.sleep(0.10)
+        vad.speech_flags = [True, False]
+        capture.chunks_queue.put(np.ones(512, dtype=np.float32))
+        capture.chunks_queue.put(np.zeros(512, dtype=np.float32))
+        for _ in range(100):
+            if receiver.called:
+                break
+            time.sleep(0.01)
+        receiver.assert_called_once_with("Новая команда")
+    finally:
+        pipeline.stop()
+
+
 def test_cancelled_recognition_cannot_deliver_a_late_transcript() -> None:
     transcriber = MagicMock()
     entered = threading.Event()
