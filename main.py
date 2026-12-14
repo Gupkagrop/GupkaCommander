@@ -41,7 +41,11 @@ from core.agent.task_pause import TaskPause
 from core.agent.tool_registry import ToolRegistry
 from core.app_finder import AppFinder, AppInfo
 from core.brain.llama_manager import LlamaServerManager
-from core.brain.llm_client import DEFAULT_CHAT_SYSTEM_PROMPT, LocalLLMClient
+from core.brain.llm_client import (
+    DEFAULT_CHAT_SYSTEM_PROMPT,
+    LocalLLMClient,
+    PlannerUnavailableError,
+)
 from core.brain.model_lifecycle import ModelLifecycle, ModelState
 from core.brain.model_settings import parse_local_model_settings
 from core.browser.cdp_bridge import BrowserCDPBridge
@@ -1036,7 +1040,7 @@ class GupkaCommanderApp(QObject):
                 logger.warning("Попытка выполнения небезопасной команды: %s", exc)
                 response_text = f"Команда заблокирована системой безопасности: {exc}"
                 self._current_response_streamed = False
-            except ConsentRequiredError as exc:
+            except (ConsentRequiredError, PlannerUnavailableError) as exc:
                 response_text = str(exc)
                 self._current_response_streamed = False
             except ActionFailedError as exc:
@@ -1751,6 +1755,8 @@ class GupkaCommanderApp(QObject):
 
             self.vision_agent.click_at(target_x, target_y, verify_change=False)
             return f"Элемент '{elem_name}' нажат через визуальный агент (Vision Fallback)."
+        except PlannerUnavailableError:
+            raise
         except Exception as exc:
             logger.warning("Ошибка при визуальном клике VisionAgent: %s", exc)
             return f"Элемент '{elem_name}' не найден на экране через визуальный анализ."

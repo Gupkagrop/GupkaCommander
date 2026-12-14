@@ -590,6 +590,11 @@ DEFAULT_CHAT_SYSTEM_PROMPT: str = (
 )
 
 
+class PlannerUnavailableError(Exception):
+    """Планировщик не смог обработать запрос."""
+
+
+
 class ThinkTagFilter:
     """Потоковый фильтр тегов внутренних рассуждений `<think>...</think>`.
 
@@ -1147,6 +1152,7 @@ class LocalLLMClient:
                 url, payload, self.timeout_seconds, cancelled, deadline,
                 openrouter_key=self._api_key,
             ) as local:
+                self._check_planner_status(local.status, payload)
                 raw = local.read() if local.status == 200 else b""
                 check_request(cancelled, deadline)
                 try:
@@ -1160,8 +1166,15 @@ class LocalLLMClient:
                 timeout=self.timeout_seconds,
                 allow_redirects=self.dialect == "llama",
             )
+            self._check_planner_status(response.status_code, payload)
             data = response.json() if response.status_code == 200 else None
         return data if isinstance(data, dict) else None
+
+    def _check_planner_status(self, status: int, payload: dict[str, Any]) -> None:
+        if self.dialect == "ollama" and "tools" in payload and status != 200:
+            raise PlannerUnavailableError(
+                f"Ollama не обработала запрос планирования (HTTP {status})."
+            )
 
     def _parse_tool_calls_from_response(self, data: dict[str, Any]) -> list[dict[str, Any]]:
         """Парсинг вызовов инструментов из ответа OpenAI Chat Completions."""

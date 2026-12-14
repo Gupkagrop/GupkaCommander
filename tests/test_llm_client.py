@@ -19,7 +19,12 @@ import pytest
 import requests
 
 from core.agent.tool_registry import ToolRegistry
-from core.brain.llm_client import SYSTEM_TOOLS, FallbackRuleEngine, LocalLLMClient
+from core.brain.llm_client import (
+    SYSTEM_TOOLS,
+    FallbackRuleEngine,
+    LocalLLMClient,
+    PlannerUnavailableError,
+)
 
 
 @pytest.fixture
@@ -447,6 +452,17 @@ def test_ollama_chat_and_planner_use_compatible_payload() -> None:
     assert (
         client.plan_actions("открой блокнот", excluded_tools=frozenset({"open_application"})) == []
     )
+
+
+def test_ollama_http_failure_is_distinct_from_empty_plan() -> None:
+    session = MagicMock(spec=requests.Session)
+    client = LocalLLMClient(session=session, dialect="ollama")
+    session.post.return_value = MagicMock(status_code=500)
+    with pytest.raises(PlannerUnavailableError, match="Ollama.*HTTP 500"):
+        client.plan_actions("открой блокнот")
+    session.post.return_value = MagicMock(status_code=200)
+    session.post.return_value.json.return_value = {"choices": []}
+    assert client.plan_actions("открой блокнот") == []
 
 
 def test_ollama_cancelled_request_does_not_send() -> None:

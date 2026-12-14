@@ -31,7 +31,7 @@ from core.agent.goal_verification import (
 from core.agent.step_verifier import StateSnapshot, StepVerifier
 from core.agent.task_pause import TaskPause
 from core.agent.tool_registry import EngineType, ToolExecutionResult, ToolRegistry
-from core.brain.llm_client import LocalLLMClient, strip_thinking_tags
+from core.brain.llm_client import LocalLLMClient, PlannerUnavailableError, strip_thinking_tags
 from core.browser.cdp_bridge import BrowserCDPBridge
 from core.consent import consent_deadline, unbound_effect
 from core.failsafe import FailSafeMonitor, get_failsafe_monitor
@@ -1447,9 +1447,7 @@ class ReActEngine:
             outcome = self._blocked_outcome(context)
         except _UnverifiedCheckpointError:
             outcome = _Outcome("blocked", "Результат действия не подтверждён; повтор заблокирован.")
-        except _PauseFocusError as exc:
-            outcome = _Outcome("blocked", str(exc))
-        except _CheckpointResumeError as exc:
+        except (_PauseFocusError, _CheckpointResumeError, PlannerUnavailableError) as exc:
             outcome = _Outcome("blocked", str(exc))
         except (OSError, ValueError, sqlite3.Error) as exc:
             logger.warning("Ошибка контрольной точки: %s", exc)
