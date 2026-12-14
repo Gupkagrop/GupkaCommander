@@ -4,7 +4,7 @@
 
 **Автономный локальный командный центр и ИИ-оператор ОС Windows 11**
 
-[![Version](https://img.shields.io/badge/Version-2.0.0-E9B44C.svg)](#-дорожная-карта-v20)
+[![Версия](https://img.shields.io/badge/Version-2.0.1-E9B44C.svg)](https://github.com/Gupkagrop/GupkaCommander/releases/tag/v2.0.1)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011-0078D4.svg?logo=windows11&logoColor=white)](https://www.microsoft.com/windows)
 [![Python Version](https://img.shields.io/badge/Python-3.12%2B-3776AB.svg?logo=python&logoColor=white)](https://www.python.org/)
 [![GUI Framework](https://img.shields.io/badge/GUI-PySide6%20Fluent%202-41CD52.svg?logo=qt&logoColor=white)](https://doc.qt.io/qtforpython-6/)
@@ -240,6 +240,15 @@ Ollama как источник текстовой модели, укажите �
 сначала проверьте его и отдельно задайте оставшиеся действия.
 
 ### Проверки на Windows
+
+В [стабильной версии 2.0.1](https://github.com/Gupkagrop/GupkaCommander/releases/tag/v2.0.1)
+прошли 60 сценариев Windows и 979 автоматических тестов. В EXE проверены
+ответ OpenRouter, продолжение задачи после перезапуска, сохранение заметки,
+редактирование, удаление и сброс памяти, а также обновление временного профиля.
+На готовых записях русский и английский с явным выбором языка дали по 10 из
+10 правильных маршрутов, автоопределение — 17 из 20. Микрофон в этой приёмке
+не использовался. Для OpenRouter доступны текст и разрешённые снимки окна.
+Передача файлов и аудио остаётся в плане.
 
 Локальная сборка из `30f5a66` прошла 60 из 60 сценариев Windows, включая
 три чтения статуса драйвера в NVIDIA App и шесть проверок отмены перед кликом
