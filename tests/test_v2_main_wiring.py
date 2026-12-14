@@ -21,6 +21,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 import pytest
 from PySide6.QtWidgets import QApplication
 
+from core.agent.checkpoint_store import CheckpointStore
 from core.agent.react_loop import AgentStepEvent, ReActEngine
 from core.agent.scenario_store import ScenarioStore
 from core.agent.task_pause import TaskPause
@@ -170,6 +171,38 @@ def test_hybrid_uses_local_chat_and_requires_permission_for_cloud_vision(
         assert (cloud is not None) == permit
         if cloud is not None:
             assert cloud.dialect == "openrouter" and cloud.model_name == "vendor/vision"
+
+
+
+def test_hybrid_bundled_starts_local_model_and_obeys_cloud_permission(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GUPKA_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-key")
+    monkeypatch.delenv("LOCAL_LLM_API_BASE", raising=False)
+    config = tmp_path / "config" / "settings.json"
+    config.parent.mkdir()
+    llm = {"source": "hybrid", "hybrid_local_source": "bundled",
+           "openrouter_model": "vendor/vision", "openrouter_supports_images": False}
+    for permit in (False, True):
+        llm["openrouter_supports_images"] = permit
+        config.write_text(json.dumps({"models": {"llm": llm}}), encoding="utf-8")
+        local, source, cloud = GupkaCommanderApp._configured_llm_client(IntentRouter())
+        assert source == "hybrid_bundled"
+        assert local.dialect == "llama" and local.supports_images
+        assert (cloud is not None) == permit
+    with patch("main.LlamaServerManager"):
+        app = GupkaCommanderApp(
+            app=qapp, enable_voice=False, enable_hotkey=False, enable_tray=False,
+            enable_llm_autostart=True,
+        )
+        try:
+            assert app.model_lifecycle is not None
+            with patch.object(app.model_lifecycle, "preload") as preload:
+                app._start_llama_servers()
+                preload.assert_called_once()
+        finally:
+            app.shutdown()
 
 
 def test_memory_dialog_blocks_new_commands_and_clears_session_on_reset(
@@ -1331,5 +1364,53 @@ def test_e2e_electron_launch_vision_som_filter_and_retry(
             mock_vision.hotkey.assert_called_once_with("ctrl", "shift", "p")
             mock_vision.click_at.assert_called_once()
             mock_llm.generate_response_stream.assert_not_called()
+    finally:
+        app.shutdown()
+
+
+@pytest.mark.parametrize("start_hidden", [True, False])
+def test_startup_offers_resume_once_for_ready_checkpoint(
+    qapp: QApplication, tmp_path: Path, start_hidden: bool
+) -> None:
+    store = CheckpointStore(tmp_path / "checkpoints.db")
+    store.start("Открыть Блокнот и записать заметку")
+    app, _, _, _, _ = _build_app(qapp, tmp_path)
+    app._checkpoint_store = store
+    try:
+        app.start(start_hidden=start_hidden)
+        if start_hidden:
+            assert not app.spotlight_bar._quick_result.isVisible()
+            app.spotlight_bar.show_bar()
+        label = app.spotlight_bar._quick_result
+        assert label.isVisible()
+        assert "Продолжи задачу" in label.toolTip()
+        assert "Открыть Блокнот и записать заметку" in label.toolTip()
+
+        app.spotlight_bar.hide_bar()
+        app.spotlight_bar.show_quick_result("Другой результат")
+        app.spotlight_bar.show_bar()
+        assert label.toolTip() == "Другой результат"
+    finally:
+        app.shutdown()
+
+
+def test_startup_never_offers_pending_or_stale_checkpoint(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    store = CheckpointStore(tmp_path / "checkpoints.db")
+    run_id = store.start("Тестовая задача")
+    store.pending(run_id)
+    app, _, _, _, _ = _build_app(qapp, tmp_path)
+    app._checkpoint_store = store
+    try:
+        app.start(start_hidden=False)
+        assert not app.spotlight_bar._quick_result.isVisible()
+
+        app.spotlight_bar.hide_bar()
+        store.discard_pending(run_id)
+        app._prepare_startup_resume()
+        store.pending(run_id)
+        app.spotlight_bar.show_bar()
+        assert not app.spotlight_bar._quick_result.isVisible()
     finally:
         app.shutdown()

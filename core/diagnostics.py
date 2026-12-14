@@ -41,8 +41,16 @@ def capture_diagnostics() -> dict[str, object]:
         "data_root": str(get_data_root()),
         "model": str(model) if model else None,
         "configured_model_source": configured.source if configured else "bundled",
+        "hybrid_local_source": (
+            configured.hybrid_local_source if configured and configured.source == "hybrid" else None
+        ),
         "external_model": (
-            configured.model if configured and configured.source != "bundled" else None
+            configured.model
+            if configured and (
+                configured.source in {"ollama", "openrouter"}
+                or (configured.source == "hybrid" and configured.hybrid_local_source == "ollama")
+            )
+            else None
         ),
         "cloud_vision_model": (
             configured.cloud_model

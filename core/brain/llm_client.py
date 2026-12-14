@@ -1117,6 +1117,8 @@ class LocalLLMClient:
         }
         if self.dialect == "ollama":
             payload.pop("tool_choice")
+        elif self.dialect == "openrouter":
+            payload["provider"] = {"require_parameters": True}
         self._apply_thinking_option(payload, enable_thinking)
 
         try:
@@ -1171,10 +1173,13 @@ class LocalLLMClient:
         return data if isinstance(data, dict) else None
 
     def _check_planner_status(self, status: int, payload: dict[str, Any]) -> None:
-        if self.dialect == "ollama" and "tools" in payload and status != 200:
+        if status == 200 or "tools" not in payload or self.dialect == "llama":
+            return
+        if self.dialect == "ollama":
             raise PlannerUnavailableError(
                 f"Ollama не обработала запрос планирования (HTTP {status})."
             )
+        raise PlannerUnavailableError(f"OpenRouter отклонил запрос планирования (HTTP {status}).")
 
     def _parse_tool_calls_from_response(self, data: dict[str, Any]) -> list[dict[str, Any]]:
         """Парсинг вызовов инструментов из ответа OpenAI Chat Completions."""

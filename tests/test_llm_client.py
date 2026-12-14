@@ -540,6 +540,7 @@ def test_openrouter_request_safety_and_tool_failure() -> None:
     assert session.post.call_args.args[0] == "https://openrouter.ai/api/v1/chat/completions"
     assert kwargs["allow_redirects"] is False
     assert kwargs["json"]["model"] == "vendor/model"
+    assert kwargs["json"]["provider"] == {"require_parameters": True}
     assert "private" not in str(kwargs["json"])
     assert "chat_template_kwargs" not in kwargs["json"]
     assert session.headers["Authorization"] == "Bearer fixture-key"
@@ -555,6 +556,20 @@ def test_openrouter_health_requires_authenticated_endpoint() -> None:
     assert not client.is_healthy()
     assert session.get.call_args.args[0] == "https://openrouter.ai/api/v1/key"
     assert session.get.call_args.kwargs["allow_redirects"] is False
+
+
+@pytest.mark.parametrize("status", [401, 402, 429, 503])
+def test_openrouter_planner_reports_rejected_request(status: int) -> None:
+    session = MagicMock(spec=requests.Session)
+    session.headers = {}
+    session.post.return_value.status_code = status
+    client = LocalLLMClient(session=session, dialect="openrouter", api_key="fixture-key")
+
+    with pytest.raises(PlannerUnavailableError, match=rf"OpenRouter.*HTTP {status}"):
+        client.plan_actions("прочитай состояние окна")
+
+    session.post.assert_called_once()
+    session.post.return_value.json.assert_not_called()
 
 
 def test_openrouter_cancels_wait_for_first_response() -> None:

@@ -293,6 +293,32 @@ class TestSettingsDialogGUI:
         dlg.close()
 
 
+    def test_hybrid_bundled_controls_and_saved_profile(
+        self, qapp: QApplication, tmp_path: Path
+    ) -> None:
+        settings_path = tmp_path / "config" / "settings.json"
+        dep_mgr = DependencyManager(
+            models_dir=tmp_path / "models", bin_dir=tmp_path / "bin",
+            state_file=tmp_path / "config" / "bootstrap_state.json",
+        )
+        dlg = SettingsDialog(settings_path=settings_path, dep_manager=dep_mgr)
+        dlg.llm_source_combo.setCurrentIndex(dlg.llm_source_combo.findData("hybrid"))
+        dlg.hybrid_local_combo.setCurrentIndex(dlg.hybrid_local_combo.findData("bundled"))
+        dlg.cloud_model_input.setText("vendor/model")
+        assert not dlg.llm_model_input.isEnabled()
+        assert dlg.llm_autostart_cb.isEnabled()
+        saved = dlg.save_settings()["models"]["llm"]
+        assert saved["source"] == "hybrid" and saved["hybrid_local_source"] == "bundled"
+        dlg.close()
+        restored = SettingsDialog(settings_path=settings_path, dep_manager=dep_mgr)
+        assert restored.hybrid_local_combo.currentData() == "bundled"
+        assert not restored.llm_api_input.isEnabled()
+        restored.hybrid_local_combo.setCurrentIndex(restored.hybrid_local_combo.findData("ollama"))
+        assert restored.llm_model_input.isEnabled()
+        assert not restored.llm_autostart_cb.isEnabled()
+        restored.close()
+
+
 class TestFailSafeAndSynthesizerHardening:
     """Тесты подавления Mouse Shake во время работы агента и изоляции сессий TTS."""
 

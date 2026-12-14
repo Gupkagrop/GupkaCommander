@@ -75,3 +75,16 @@ def test_hybrid_requires_both_models_and_preserves_capabilities() -> None:
             parse_local_model_settings({"models": {"llm": missing}})
     with pytest.raises(ValueError):
         parse_local_model_settings({"models": {"llm": dict(llm, api_base="http://remote:80/v1")}})
+
+
+def test_hybrid_bundled_accepts_missing_ollama_and_rejects_unknown_source() -> None:
+    llm = {
+        "source": "hybrid", "hybrid_local_source": "bundled",
+        "openrouter_model": "provider/model", "api_base": "invalid",
+    }
+    settings = parse_local_model_settings({"models": {"llm": llm}})
+    assert settings.hybrid_local_source == "bundled"
+    assert settings.cloud_model == "provider/model"
+    llm["hybrid_local_source"] = "unknown"
+    with pytest.raises(ValueError):
+        parse_local_model_settings({"models": {"llm": llm}})

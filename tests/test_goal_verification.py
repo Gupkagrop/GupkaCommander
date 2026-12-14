@@ -206,6 +206,38 @@ def test_hybrid_vision_requires_current_window_and_never_sends_memory() -> None:
         assert not engine._use_cloud_vision(obs, context)
 
 
+
+def test_hybrid_visual_recovery_uses_cloud_after_empty_local_plan() -> None:
+    local = MagicMock()
+    local.supports_images = True
+    local.plan_actions.return_value = []
+    cloud = MagicMock()
+    cloud.supports_images = True
+    cloud.plan_actions.return_value = [{"tool": "click_screen", "parameters": {"x": 1, "y": 2}}]
+    verifier = MagicMock()
+    verifier.foreground_id.return_value = 11
+    monitor = MagicMock()
+    monitor.is_interrupted.return_value = False
+    engine = ReActEngine(local, MagicMock(), step_verifier=verifier, failsafe_monitor=monitor,
+                         cloud_vision_client=cloud)
+    region = MonitorInfo(1, 0, 0, 100, 100)
+    obs = _Observation(region, "Окно", "", image_b64="frame", image_region=region,
+                       foreground_id=11)
+    context = _RunContext(time.monotonic() + 5, 2, steps=[{"output": "Личная запись"}])
+    with patch.object(engine, "_window_region", return_value=region), patch.object(
+        engine, "_ocr_prompt", return_value=""
+    ):
+        result = engine._plan_step_actions("Задача", 1, obs, context, "Личная память", None)
+        assert result == [{"tool": "click_screen", "parameters": {"x": 1, "y": 2}}]
+        request = cloud.plan_actions.call_args.kwargs
+        assert "Личная запись" not in request["prompt"]
+        assert "Личная память" not in request["system_prompt"]
+        cloud.reset_mock()
+        verifier.foreground_id.return_value = 22
+        assert engine._plan_step_actions("Задача", 1, obs, context, "Личная память", None) == []
+        cloud.plan_actions.assert_not_called()
+
+
 def test_text_readback_is_exposed_once_and_only_in_the_same_window() -> None:
     engine = ReActEngine(MagicMock(), MagicMock(), step_verifier=MagicMock())
     region = MonitorInfo(1, 0, 0, 100, 100)

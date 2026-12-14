@@ -268,7 +268,7 @@ class GupkaCommanderApp(QObject):
             if enable_llm_autostart
             and llama_manager is None
             and llm_client is None
-            and self._model_source == "bundled"
+            and self._model_source in {"bundled", "hybrid_bundled"}
             and self.llm_client.api_base == "http://127.0.0.1:8080/v1"
             else None
         )
@@ -283,6 +283,7 @@ class GupkaCommanderApp(QObject):
         self.step_verifier: StepVerifier | None = step_verifier
         self.react_engine: ReActEngine | None = react_engine
         self._checkpoint_store = checkpoint_store
+        self._startup_resume_id: str | None = None
         self.enable_llm_autostart = enable_llm_autostart
         self._async_execution: bool = async_execution
         self._command_worker: CommandWorker | None = None
@@ -398,15 +399,19 @@ class GupkaCommanderApp(QObject):
             logger.warning("Не удалось прочитать настройки текстовой модели: %s", exc)
             return LocalLLMClient(router=router), "bundled", None
         if settings.source in {"ollama", "hybrid"}:
-            client = LocalLLMClient(
-                api_base=settings.api_base,
-                model_name=settings.model,
-                router=router,
-                dialect="ollama",
-                supports_images=settings.supports_images,
-            )
+            bundled = settings.source == "hybrid" and settings.hybrid_local_source == "bundled"
+            if bundled:
+                client = LocalLLMClient(router=router)
+            else:
+                client = LocalLLMClient(
+                    api_base=settings.api_base,
+                    model_name=settings.model,
+                    router=router,
+                    dialect="ollama",
+                    supports_images=settings.supports_images,
+                )
             cloud = None
-            if settings.source == "hybrid" and not settings.supports_images:
+            if settings.source == "hybrid":
                 key = GupkaCommanderApp._openrouter_key()
                 if key and settings.cloud_supports_images:
                     cloud = LocalLLMClient(
@@ -416,7 +421,7 @@ class GupkaCommanderApp(QObject):
                         api_key=key,
                         supports_images=True,
                     )
-            return client, settings.source, cloud
+            return client, "hybrid_bundled" if bundled else settings.source, cloud
         if settings.source == "openrouter":
             client = LocalLLMClient(
                 model_name=settings.model,
@@ -514,6 +519,7 @@ class GupkaCommanderApp(QObject):
         if isinstance(self.spotlight_bar, SpotlightBar):
             self.voice_bridge.quick_result.connect(self.spotlight_bar.show_quick_result)
             self.voice_bridge.compact_history.connect(self._ui_compact_history)
+            self.spotlight_bar.visibility_changed.connect(self._offer_startup_resume)
         if hasattr(self.tray_manager, "release_vram_triggered"):
             self.tray_manager.release_vram_triggered.connect(self._release_vram)
 
@@ -1223,7 +1229,7 @@ class GupkaCommanderApp(QObject):
 
     def _offline_casual_chat_reply(self, text: str) -> str:
         """Безопасный ответ для CASUAL_CHAT при оффлайн LLM без запуска поиска в браузере."""
-        if self._model_source != "bundled":
+        if self._model_source not in {"bundled", "hybrid_bundled"}:
             return self._external_model_unavailable()
         fallback_engine = getattr(self.llm_client, "fallback_engine", None)
         if fallback_engine is not None and hasattr(fallback_engine, "respond"):
@@ -1294,6 +1300,34 @@ class GupkaCommanderApp(QObject):
             p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
         )
 
+    def _prepare_startup_resume(self) -> None:
+        """Запоминает безопасную контрольную точку до появления панели."""
+        if self._checkpoint_store is None:
+            return
+        try:
+            checkpoint = self._checkpoint_store.latest_unfinished()
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            logger.warning("Не удалось прочитать незавершённую задачу: %s", exc)
+            return
+        if checkpoint is not None and checkpoint.state == "ready":
+            self._startup_resume_id = checkpoint.run_id
+
+    def _offer_startup_resume(self, visible: bool) -> None:
+        """Один раз предлагает продолжение актуальной сохранённой задачи."""
+        if not visible or self._startup_resume_id is None or self._checkpoint_store is None:
+            return
+        resume_id, self._startup_resume_id = self._startup_resume_id, None
+        try:
+            checkpoint = self._checkpoint_store.latest_unfinished()
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            logger.warning("Не удалось прочитать незавершённую задачу: %s", exc)
+            return
+        if checkpoint is None or checkpoint.run_id != resume_id or checkpoint.state != "ready":
+            return
+        self.spotlight_bar.show_quick_result(
+            f"Продолжить задачу? Напишите «Продолжи задачу». Цель: {checkpoint.goal}"
+        )
+
     def _resume_last_task(self) -> str:
         store = self._checkpoint_store
         checkpoint = store.latest_unfinished() if store else None
@@ -1326,7 +1360,7 @@ class GupkaCommanderApp(QObject):
                 return "Продолжение отложено. Локальная модель пока недоступна."
             if scenario_hints is not None:
                 return "Сценарий не запущен. Для проверки шагов нужна доступная модель."
-            if self._model_source != "bundled":
+            if self._model_source not in {"bundled", "hybrid_bundled"}:
                 return self._external_model_unavailable()
             return self._handle_ai_cognitive(text)
 
@@ -1987,7 +2021,7 @@ class GupkaCommanderApp(QObject):
                 return self._execute_planned_actions(actions, goal=text)
             return self._stream_cognitive_response(text)
 
-        if self._model_source != "bundled":
+        if self._model_source not in {"bundled", "hybrid_bundled"}:
             return self._external_model_unavailable()
         lower = text.strip().lower()
         if any(w in lower for w in ("привет", "здравствуй", "добрый день")):
@@ -2420,7 +2454,7 @@ class GupkaCommanderApp(QObject):
 
     def _start_llama_servers(self) -> None:
         """Запускает VLM (:8080) и Qwen3-TTS (:8081) под контролем VRAMBudgetGuard."""
-        if self._model_source != "bundled":
+        if self._model_source not in {"bundled", "hybrid_bundled"}:
             if self.enable_voice:
                 threading.Thread(target=self.llama_manager.start_tts, daemon=True).start()
             return
@@ -2467,6 +2501,8 @@ class GupkaCommanderApp(QObject):
                 self._abort_timer.start()
             except Exception as exc:
                 logger.warning("Не удалось запустить голосовой конвейер: %s", exc)
+
+        self._prepare_startup_resume()
 
         # 4. Отображение главного окна SpotlightBar и обновление контекстных чипов
         if not start_hidden:

@@ -746,6 +746,8 @@ class ReActEngine:
         context: _RunContext,
         system_prompt: str,
         callback: Callable[[AgentStepEvent], None] | None,
+        *,
+        cloud_recovery: bool = False,
     ) -> list[dict[str, Any]]:
         step_prompt = self._build_step_prompt(
             goal, step_idx, context.max_steps, obs, context.steps, context.hint
@@ -757,7 +759,7 @@ class ReActEngine:
         cloud_tools = frozenset({"finish_task", "click_screen", "click_som", "inspect_ui_elements",
                                  "click_ui_element", "type_into_ui_element", "type_text",
                                  "press_key", "scroll_screen", "wait_seconds"})
-        if self._use_cloud_vision(obs, context):
+        if self._use_cloud_vision(obs, context, recovery=cloud_recovery):
             assert self.cloud_vision_client is not None
             planner = self.cloud_vision_client
             step_prompt = self._build_step_prompt(
@@ -797,14 +799,24 @@ class ReActEngine:
             )
             if planner is self.cloud_vision_client:
                 return [action for action in actions if action.get("tool") in cloud_tools]
-            return actions
         finally:
             context.record("planning", started)
+        if not actions and not cloud_recovery and self._use_cloud_vision(
+            obs, context, recovery=True
+        ):
+            return self._plan_step_actions(
+                goal, step_idx, obs, context, system_prompt, callback, cloud_recovery=True
+            )
+        return actions
 
-    def _use_cloud_vision(self, obs: _Observation, context: _RunContext) -> bool:
+    def _use_cloud_vision(
+        self, obs: _Observation, context: _RunContext, *, recovery: bool = False
+    ) -> bool:
         """Выбирает облачное зрение только для актуального кадра целевого окна."""
         cloud = self.cloud_vision_client
-        if cloud is None or getattr(self.llm_client, "supports_images", True) is not False:
+        if cloud is None or (
+            not recovery and getattr(self.llm_client, "supports_images", True) is not False
+        ):
             return False
         if getattr(cloud, "supports_images", False) is not True:
             return False

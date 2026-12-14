@@ -535,12 +535,19 @@ class SettingsDialog(QDialog):
              ("OpenRouter", "openrouter"), ("Комбинированная", "hybrid")),
             str(llm_cfg.get("source", "bundled")),
         )
+        self.hybrid_local_combo = QComboBox(card)
+        _populate_combo(
+            self.hybrid_local_combo,
+            (("Встроенная модель", "bundled"), ("Ollama", "ollama")),
+            str(llm_cfg.get("hybrid_local_source", "ollama")),
+        )
         self.llm_api_input = QLineEdit(
             str(llm_cfg.get("api_base", "http://127.0.0.1:11434/v1")), card
         )
         self.llm_model_input = QLineEdit(str(llm_cfg.get("model", "")), card)
         self.llm_model_input.setPlaceholderText("Например, qwen3:4b")
         source_form.addRow("Источник модели:", self.llm_source_combo)
+        source_form.addRow("Локальная модель в комбинированном режиме:", self.hybrid_local_combo)
         source_form.addRow("Адрес Ollama:", self.llm_api_input)
         source_form.addRow("Модель Ollama:", self.llm_model_input)
         self.llm_images_cb = QCheckBox("Модель поддерживает изображения", card)
@@ -582,16 +589,22 @@ class SettingsDialog(QDialog):
 
         def update_source() -> None:
             source = _combo_value(self.llm_source_combo, "bundled")
-            external = source in {"ollama", "hybrid"}
+            hybrid = source == "hybrid"
+            self.hybrid_local_combo.setEnabled(hybrid)
+            bundled = source == "bundled" or (
+                hybrid and _combo_value(self.hybrid_local_combo, "ollama") == "bundled"
+            )
+            external = source == "ollama" or (hybrid and not bundled)
             self.llm_api_input.setEnabled(external)
             self.llm_model_input.setEnabled(external)
             self.llm_images_cb.setEnabled(external)
             cloud = source in {"openrouter", "hybrid"}
             self.cloud_model_input.setEnabled(cloud)
             self.cloud_images_cb.setEnabled(cloud)
-            self.llm_autostart_cb.setEnabled(not external and not cloud)
+            self.llm_autostart_cb.setEnabled(bundled)
 
         self.llm_source_combo.currentIndexChanged.connect(update_source)
+        self.hybrid_local_combo.currentIndexChanged.connect(update_source)
         update_source()
 
         self.show_bootstrap_cb = QCheckBox(
@@ -675,6 +688,7 @@ class SettingsDialog(QDialog):
         tts_cfg["engine"] = tts_engine
         llm_cfg = self._data["models"]["llm"]
         llm_cfg["source"] = _combo_value(self.llm_source_combo, "bundled")
+        llm_cfg["hybrid_local_source"] = _combo_value(self.hybrid_local_combo, "ollama")
         llm_cfg["api_base"] = self.llm_api_input.text().strip()
         llm_cfg["model"] = self.llm_model_input.text().strip()
         llm_cfg["supports_images"] = self.llm_images_cb.isChecked()

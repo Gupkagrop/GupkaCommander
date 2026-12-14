@@ -14,6 +14,7 @@ class LocalModelSettings:
     supports_images: bool = False
     cloud_model: str = ""
     cloud_supports_images: bool = False
+    hybrid_local_source: str = "ollama"
 
 
 def parse_local_model_settings(settings: object) -> LocalModelSettings:
@@ -41,7 +42,10 @@ def parse_local_model_settings(settings: object) -> LocalModelSettings:
                 source, "https://openrouter.ai/api/v1", cloud_model,
                 llm.get("openrouter_supports_images") is True,
             )
-    if source in {"ollama", "hybrid"}:
+    hybrid_local_source = llm.get("hybrid_local_source", "ollama")
+    if source == "hybrid" and hybrid_local_source not in ("bundled", "ollama"):
+        raise ValueError("Выберите встроенную модель или Ollama для комбинированного режима.")
+    if source == "ollama" or (source == "hybrid" and hybrid_local_source == "ollama"):
         try:
             parsed = urlsplit(url)
             valid = (
@@ -60,4 +64,5 @@ def parse_local_model_settings(settings: object) -> LocalModelSettings:
     return LocalModelSettings(
         source, url, model, llm.get("supports_images") is True,
         cloud_model, llm.get("openrouter_supports_images") is True,
+        hybrid_local_source if source == "hybrid" else "ollama",
     )
