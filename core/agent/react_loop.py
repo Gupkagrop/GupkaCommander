@@ -238,10 +238,12 @@ class ReActEngine:
         checkpoint_store: CheckpointStore | None = None,
         include_memory_context: bool = True,
         cloud_vision_client: LocalLLMClient | None = None,
+        cloud_text_client: LocalLLMClient | None = None,
     ) -> None:
         """Инициализация ReAct-движка."""
         self.llm_client = llm_client
         self.cloud_vision_client = cloud_vision_client
+        self.cloud_text_client = cloud_text_client
         self.tool_registry = tool_registry
         self.memory_manager = memory_manager or tool_registry.memory_manager
         self.include_memory_context = include_memory_context
@@ -751,7 +753,9 @@ class ReActEngine:
         callback: Callable[[AgentStepEvent], None] | None,
         *,
         cloud_recovery: bool = False,
+        local_fallback: bool = False,
     ) -> list[dict[str, Any]]:
+        original_system_prompt = system_prompt
         step_prompt = self._build_step_prompt(
             goal, step_idx, context.max_steps, obs, context.steps, context.hint
         )
@@ -762,16 +766,25 @@ class ReActEngine:
         cloud_tools = frozenset({"finish_task", "click_screen", "click_som", "inspect_ui_elements",
                                  "click_ui_element", "type_into_ui_element", "type_text",
                                  "press_key", "scroll_screen", "wait_seconds"})
-        if self._use_cloud_vision(obs, context, recovery=cloud_recovery):
+        cloud_text = (not local_fallback and self._use_cloud_text(obs, context, step_idx))
+        if not local_fallback and self._use_cloud_vision(obs, context, recovery=cloud_recovery):
             assert self.cloud_vision_client is not None
             planner = self.cloud_vision_client
+            cloud_text = False
             step_prompt = self._build_step_prompt(
                 goal, step_idx, context.max_steps, obs, [], ""
             )
             system_prompt = _BASE_REACT_SYSTEM_PROMPT
+        elif cloud_text:
+            assert self.cloud_text_client is not None
+            planner = self.cloud_text_client
+            step_prompt = self._build_step_prompt(goal, step_idx, context.max_steps, obs, [], "")
+            system_prompt = _BASE_REACT_SYSTEM_PROMPT
+        using_cloud = planner is not self.llm_client
         title = (
             "Планирую визуальный шаг через OpenRouter"
             if planner is self.cloud_vision_client
+            else "Планирую сложный шаг через облачную модель" if using_cloud
             else f"Планирование шага {step_idx}"
         )
         self._emit_event(
@@ -782,29 +795,43 @@ class ReActEngine:
             kwargs.update(cancelled=self.failsafe_monitor.is_interrupted, deadline=context.deadline)
         if "excluded_tools" in parameters:
             excluded = self._unavailable_tools(goal, obs, context)
-            if planner is self.cloud_vision_client:
+            if using_cloud:
                 excluded |= frozenset(
                     schema["function"]["name"] for schema in ToolRegistry.get_openai_tools()
                     if schema["function"]["name"] not in cloud_tools
                 )
             kwargs["excluded_tools"] = excluded
         if (
-            obs.image_b64 and obs.image_region and not context.awaiting_visual_confirmation
+            not using_cloud and obs.image_b64 and obs.image_region
+            and not context.awaiting_visual_confirmation
             and not self._filter_som_elements(goal, obs.uia_elements)
         ):
             step_prompt += self._ocr_prompt(obs.image_b64, context)
         try:
             self._check_budget(context)
-            if planner is self.cloud_vision_client and self._focus_changed(obs):
+            if using_cloud and self._focus_changed(obs):
                 return []
             actions = planner.plan_actions(
-                prompt=step_prompt, image_b64=obs.image_b64, system_prompt=system_prompt, **kwargs
+                prompt=step_prompt, image_b64=obs.image_b64 if not cloud_text else None,
+                system_prompt=system_prompt, **kwargs
             )
-            if planner is self.cloud_vision_client:
-                return [action for action in actions if action.get("tool") in cloud_tools]
+            if using_cloud:
+                filtered = [action for action in actions if action.get("tool") in cloud_tools]
+                if filtered or not cloud_text:
+                    return filtered
+                return self._plan_step_actions(
+                    goal, step_idx, obs, context, original_system_prompt, callback,
+                    local_fallback=True
+                )
+        except PlannerUnavailableError:
+            if not using_cloud:
+                raise
+            return self._plan_step_actions(
+                goal, step_idx, obs, context, original_system_prompt, callback, local_fallback=True
+            )
         finally:
             context.record("planning", started)
-        if not actions and not cloud_recovery and self._use_cloud_vision(
+        if not actions and not cloud_recovery and not local_fallback and self._use_cloud_vision(
             obs, context, recovery=True
         ):
             return self._plan_step_actions(
@@ -812,13 +839,25 @@ class ReActEngine:
             )
         return actions
 
+    def _use_cloud_text(
+        self, obs: _Observation, context: _RunContext, step_idx: int
+    ) -> bool:
+        """Выбирает разрешённую облачную модель для сложного текстового шага."""
+        if self.cloud_text_client is None or obs is context.resume_observation:
+            return False
+        if not obs.foreground_id or self._focus_changed(obs):
+            return False
+        failed = sum(step.get("success") is False for step in context.steps)
+        return len(obs.uia_elements) >= 20 or failed >= 2 or step_idx >= 6
+
     def _use_cloud_vision(
         self, obs: _Observation, context: _RunContext, *, recovery: bool = False
     ) -> bool:
         """Выбирает облачное зрение только для актуального кадра целевого окна."""
         cloud = self.cloud_vision_client
         if cloud is None or (
-            not recovery and getattr(self.llm_client, "supports_images", True) is not False
+            not recovery and not context.escalated
+            and getattr(self.llm_client, "supports_images", True) is not False
         ):
             return False
         if getattr(cloud, "supports_images", False) is not True:

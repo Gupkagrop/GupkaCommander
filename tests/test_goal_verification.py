@@ -4,6 +4,8 @@ import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from core.agent.checkpoint_store import CheckpointStore
 from core.agent.goal_verification import GoalEvidence, driver_status, find_app_window
 from core.agent.react_loop import ReActEngine, _Observation, _RunContext
@@ -238,6 +240,32 @@ def test_hybrid_visual_recovery_uses_cloud_after_empty_local_plan() -> None:
         cloud.plan_actions.assert_not_called()
 
 
+
+def test_hybrid_escalates_failed_visual_step_with_current_frame() -> None:
+    local = MagicMock()
+    local.supports_images = True
+    cloud = MagicMock()
+    cloud.supports_images = True
+    cloud.plan_actions.return_value = [{"tool": "inspect_ui_elements", "parameters": {}}]
+    verifier = MagicMock()
+    verifier.foreground_id.return_value = 11
+    monitor = MagicMock()
+    monitor.is_interrupted.return_value = False
+    engine = ReActEngine(local, MagicMock(), step_verifier=verifier, failsafe_monitor=monitor,
+                         cloud_vision_client=cloud)
+    region = MonitorInfo(1, 0, 0, 100, 100)
+    obs = _Observation(region, "Окно", "", image_b64="frame", image_region=region,
+                       foreground_id=11)
+    context = _RunContext(time.monotonic() + 5, 2, escalated=True)
+    with patch.object(engine, "_window_region", return_value=region), patch.object(
+        engine, "_ocr_prompt", return_value=""
+    ):
+        assert engine._plan_step_actions("Задача", 2, obs, context, "", None)
+        cloud.plan_actions.assert_called_once()
+        local.plan_actions.assert_not_called()
+        verifier.foreground_id.return_value = 22
+        assert not engine._use_cloud_vision(obs, context)
+
 def test_text_readback_is_exposed_once_and_only_in_the_same_window() -> None:
     engine = ReActEngine(MagicMock(), MagicMock(), step_verifier=MagicMock())
     region = MonitorInfo(1, 0, 0, 100, 100)
@@ -447,3 +475,33 @@ def test_frame_pixel_coordinates_are_offset_and_reject_out_of_bounds() -> None:
     assert ReActEngine._resolve_screen_click(outside, region) is None
     assert ReActEngine._resolve_screen_click({"x": 1001, "y": 5}, region) is None
     assert ReActEngine._resolve_screen_click({"x": 5}, region) is None
+
+
+@pytest.mark.parametrize("reason", ["tree", "failures", "long"])
+def test_hybrid_complex_text_routing_and_local_fallback(reason: str) -> None:
+    local = MagicMock()
+    local.plan_actions.return_value = [{"tool": "inspect_ui_elements", "parameters": {}}]
+    cloud = MagicMock()
+    cloud.plan_actions.return_value = [{"tool": "inspect_ui_elements", "parameters": {}}]
+    verifier = MagicMock()
+    verifier.foreground_id.return_value = 11
+    monitor = MagicMock()
+    monitor.is_interrupted.return_value = False
+    engine = ReActEngine(local, MagicMock(), step_verifier=verifier, failsafe_monitor=monitor,
+                         cloud_text_client=cloud)
+    region = MonitorInfo(1, 0, 0, 100, 100)
+    obs = _Observation(region, "Окно", "", image_b64="private image", foreground_id=11)
+    if reason == "tree":
+        obs.uia_elements = [{} for _ in range(20)]
+    failures = [{"success": False, "output": "private history"}]
+    failures *= 2 if reason == "failures" else 0
+    context = _RunContext(time.monotonic() + 5, 10, steps=failures)
+    step = 6 if reason == "long" else 1
+    assert engine._plan_step_actions("Задача", step, obs, context, "private memory", None)
+    request = cloud.plan_actions.call_args.kwargs
+    assert request["image_b64"] is None
+    assert "private history" not in request["prompt"]
+    assert "private memory" not in request["system_prompt"]
+    cloud.plan_actions.side_effect = PlannerUnavailableError("offline")
+    assert engine._plan_step_actions("Задача", step, obs, context, "private memory", None)
+    assert local.plan_actions.call_args.kwargs["system_prompt"] == "private memory"
