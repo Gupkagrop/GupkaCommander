@@ -425,7 +425,34 @@ GupkaCommander/
 
 ---
 
-## 🧪 Тестирование и сенсоры качества (Harness)
+<a id="desktop-checks"></a>
+
+## Проверка качества
+
+Для проверки Windows используйте интерактивный рабочий стол. Сначала соберите приложение,
+затем выполните команду ниже. Не скрывайте тестовое окно и дождитесь завершения процесса.
+Если одновременно запустить другую проверку интерфейса, окна могут перехватить фокус.
+Матрица открывает тестовые окна и проверяет статус драйвера в NVIDIA App без установки.
+
+```powershell
+uv run python -m PyInstaller GupkaCommander.spec --clean --noconfirm
+$exe = (Resolve-Path .\dist\GupkaCommander\GupkaCommander.exe).Path
+$report = Join-Path $PWD ("logs/windows-" + [guid]::NewGuid() + ".json")
+& $exe --benchmark-windows $report | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "Приёмка не пройдена. Отчёт $report" }
+Get-Content $report -Raw -Encoding utf8 | ConvertFrom-Json | Select-Object passed,total
+```
+
+Покрытие кода измеряйте одинаково до и после изменения тестов. Процент показывает,
+какой код выполнился. Для проверки качества утверждений отдельно воспроизведите дефект
+и убедитесь, что тест обнаруживает именно его.
+
+```powershell
+New-Item -ItemType Directory -Force logs | Out-Null
+$env:COVERAGE_FILE = "$PWD/logs/.coverage"
+uv run --with coverage python -m coverage run --branch --source=core,gui,main -m pytest -q
+uv run --with coverage python -m coverage report
+```
 
 ```powershell
 # Запуск полного набора тестов

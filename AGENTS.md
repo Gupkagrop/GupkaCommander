@@ -18,7 +18,10 @@
 - **Format:** `uv run ruff format .`
 - **Run Development:** `uv run python main.py`
 - **Run Tests:** `uv run pytest`
-- **Typecheck:** `uv run mypy core`
+- **Typecheck:** `uv run mypy core gui main.py`
+- **Build:** `uv run python -m PyInstaller GupkaCommander.spec --clean --noconfirm`
+- **Targeted tests:** `uv run pytest -xq -k consent`
+- **Windows acceptance:** [Run GUI probes serially with visible windows](README.md#desktop-checks). A hidden first window invalidates UIA measurements. Wait for the EXE to exit before starting another probe.
 
 ## 3. Session Continuity & Orientation Protocol
 - **Every new chat/task MUST start with:**
