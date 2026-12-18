@@ -280,10 +280,9 @@ class ReActEngine:
 
     def _sync_llm_tools(self) -> None:
         """Регистрирует расширенные инструменты ToolRegistry в клиенте LLM."""
-        if hasattr(self.llm_client, "tools") and isinstance(
-            getattr(self.llm_client, "tools", None), list
-        ):
-            self.llm_client.tools = self.tool_registry.get_openai_tools()
+        for client in (self.llm_client, self.cloud_text_client, self.cloud_vision_client):
+            if client is not None and isinstance(getattr(client, "tools", None), list):
+                client.tools = self.tool_registry.get_openai_tools()
 
     def _emit_event(
         self,
