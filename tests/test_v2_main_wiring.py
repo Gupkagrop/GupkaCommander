@@ -1491,3 +1491,17 @@ def test_hybrid_local_file_never_uses_cloud_or_fake_fallback(
             app._file_cloud.generate_response_stream.assert_not_called()
     finally:
         app.shutdown()
+
+
+def test_closing_native_dialog_does_not_quit_background_agent(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    app, _, _, _, _ = _build_app(qapp, tmp_path)
+    previous = qapp.quitOnLastWindowClosed()
+    try:
+        qapp.setQuitOnLastWindowClosed(True)
+        app.start(start_hidden=True)
+        assert not qapp.quitOnLastWindowClosed()
+    finally:
+        app.shutdown()
+        qapp.setQuitOnLastWindowClosed(previous)

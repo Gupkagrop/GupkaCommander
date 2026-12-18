@@ -2554,6 +2554,9 @@ class GupkaCommanderApp(QObject):
         """
         logger.info("Запуск подсистем GupkaCommander (start_hidden=%s)...", start_hidden)
 
+        # Spotlight — служебное окно Qt. Закрытие диалога файла не должно завершать агент.
+        self._app.setQuitOnLastWindowClosed(False)
+
         # 0. Монитор безопасности FailSafe
         try:
             self.failsafe_monitor.start()
