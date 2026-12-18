@@ -957,15 +957,23 @@ class SpotlightBar(QWidget):
 
     def _choose_attachment(self) -> None:
         """Выбирает файл, который будет приложен к следующему вопросу."""
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Выберите файл", "",
-            "Поддерживаемые файлы (*.pdf *.wav *.mp3 *.txt *.png *.jpg *.jpeg)",
-        )
+        hide_on_blur = self._hide_on_focus_loss
+        self._hide_on_focus_loss = False
+        try:
+            path, _ = QFileDialog.getOpenFileName(
+                self, "Выберите файл", "",
+                "Поддерживаемые файлы (*.pdf *.wav *.mp3 *.txt *.png *.jpg *.jpeg)",
+            )
+        finally:
+            self._hide_on_focus_loss = hide_on_blur
         if path:
             self._attachment_path = path
             self._attachment_button.setToolTip(f"Вложение: {Path(path).name}")
             self._attachment_remove.show()
-            self._search_input.setFocus()
+        if self.isVisible():
+            self.raise_()
+            self.activateWindow()
+            self._search_input.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _clear_attachment(self) -> None:
         """Убирает файл из следующего вопроса."""

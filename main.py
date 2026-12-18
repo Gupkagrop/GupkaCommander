@@ -976,7 +976,7 @@ class GupkaCommanderApp(QObject):
         self._abort_audio_handled = False
         if type(self.spotlight_bar) is SpotlightBar:
             self.spotlight_bar.show_quick_result("Команда принята")
-            if scenario is None:
+            if scenario is None and attachment_path is None:
                 self.spotlight_bar.restore_target_focus()
         trace.mark("accepted")
         worker = CommandWorker(

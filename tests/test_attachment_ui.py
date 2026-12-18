@@ -27,3 +27,25 @@ def test_attachment_selection_removal_and_submission(monkeypatch, tmp_path):
     bar._on_enter_pressed()
     assert ordinary == ["Проверь", "Проверь"]
     bar.close()
+
+
+def test_picker_keeps_command_bar_visible_and_restores_focus(monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    bar = SpotlightBar(hide_on_focus_loss=True)
+
+    def cancel(*args):
+        assert not bar.get_hide_on_focus_loss()
+        return "", ""
+
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", cancel)
+    try:
+        bar.show()
+        bar._attachment_button.setFocus()
+        app.processEvents()
+        bar._choose_attachment()
+        app.processEvents()
+        assert bar.isVisible()
+        assert bar.focusWidget() is bar.search_input
+        assert bar.get_hide_on_focus_loss()
+    finally:
+        bar.close()
