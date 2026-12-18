@@ -30,6 +30,7 @@ from PySide6.QtGui import (
     QShowEvent,
 )
 from PySide6.QtWidgets import (
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -476,6 +477,7 @@ class SpotlightBar(QWidget):
     DEFAULT_WIDTH: int = 732
 
     command_submitted = Signal(str)
+    attachment_submitted = Signal(str, str)
     visibility_changed = Signal(bool)
     mute_toggled_requested = Signal(bool)
     settings_requested = Signal()
@@ -501,6 +503,7 @@ class SpotlightBar(QWidget):
         """Инициализация окна SpotlightBar с поддержкой всех параметров Concept B."""
         super().__init__(parent)
 
+        self._attachment_path = ""
         self._pipeline_state: str = "IDLE"
         self._is_muted: bool = False
         self._hide_on_focus_loss: bool = bool(hide_on_focus_loss)
@@ -718,6 +721,19 @@ class SpotlightBar(QWidget):
         self._search_input.returnPressed.connect(self._on_enter_pressed)
         self._input_row_layout.addWidget(self._search_input, stretch=1)
 
+        self._attachment_button = QPushButton("📎", input_row)
+        self._attachment_button.setAccessibleName("Выбрать вложение")
+        self._attachment_button.setToolTip("Выбрать файл для вопроса")
+        self._attachment_button.clicked.connect(self._choose_attachment)
+        self._input_row_layout.addWidget(self._attachment_button)
+
+        self._attachment_remove = QPushButton("×", input_row)
+        self._attachment_remove.setAccessibleName("Удалить вложение")
+        self._attachment_remove.setToolTip("Удалить вложение")
+        self._attachment_remove.clicked.connect(self._clear_attachment)
+        self._attachment_remove.hide()
+        self._input_row_layout.addWidget(self._attachment_remove)
+
         self._status_badge = QLabel(get_status_label_ru("IDLE"), input_row)
         self._status_badge.setObjectName("statusBadge")
         self._status_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -910,6 +926,23 @@ class SpotlightBar(QWidget):
             return
         self.resize(self.width(), target_height)
 
+    def _choose_attachment(self) -> None:
+        """Выбирает файл, который будет приложен к следующему вопросу."""
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Выберите файл", "",
+            "Поддерживаемые файлы (*.pdf *.wav *.mp3 *.txt *.png *.jpg *.jpeg)",
+        )
+        if path:
+            self._attachment_path = path
+            self._attachment_button.setToolTip(f"Вложение: {Path(path).name}")
+            self._attachment_remove.show()
+
+    def _clear_attachment(self) -> None:
+        """Убирает файл из следующего вопроса."""
+        self._attachment_path = ""
+        self._attachment_button.setToolTip("Выбрать файл для вопроса")
+        self._attachment_remove.hide()
+
     def _on_enter_pressed(self) -> None:
         """Отправка непустой команды пользователя при нажатии Enter."""
         text = self.search_input.text().strip()
@@ -917,6 +950,11 @@ class SpotlightBar(QWidget):
             return
         self._quick_result.hide()
         self._on_drawer_animation_step()
+        if self._attachment_path:
+            path = self._attachment_path
+            self._clear_attachment()
+            self.attachment_submitted.emit(text, path)
+            return
         self.command_submitted.emit(text)
 
     def _on_mic_btn_clicked(self) -> None:
