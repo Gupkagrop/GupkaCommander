@@ -31,7 +31,12 @@ from core.agent.goal_verification import (
 from core.agent.step_verifier import StateSnapshot, StepVerifier
 from core.agent.task_pause import TaskPause
 from core.agent.tool_registry import EngineType, ToolExecutionResult, ToolRegistry
-from core.brain.llm_client import LocalLLMClient, PlannerUnavailableError, strip_thinking_tags
+from core.brain.llm_client import (
+    LocalLLMClient,
+    PlannerUnavailableError,
+    RejectedPlanError,
+    strip_thinking_tags,
+)
 from core.browser.cdp_bridge import BrowserCDPBridge
 from core.consent import consent_deadline, unbound_effect
 from core.failsafe import FailSafeMonitor, get_failsafe_monitor
@@ -783,7 +788,7 @@ class ReActEngine:
         using_cloud = planner is not self.llm_client
         title = (
             "Планирую визуальный шаг через OpenRouter"
-            if planner is self.cloud_vision_client
+            if using_cloud and not cloud_text
             else "Планирую сложный шаг через облачную модель" if using_cloud
             else f"Планирование шага {step_idx}"
         )
@@ -817,20 +822,23 @@ class ReActEngine:
             )
             if using_cloud:
                 filtered = [action for action in actions if action.get("tool") in cloud_tools]
-                if filtered or not cloud_text:
+                if actions or cloud_recovery:
                     return filtered
-                return self._plan_step_actions(
-                    goal, step_idx, obs, context, original_system_prompt, callback,
-                    local_fallback=True
-                )
+                actions = []
+        except RejectedPlanError:
+            raise
         except PlannerUnavailableError:
             if not using_cloud:
                 raise
+            actions = []
+        finally:
+            context.record("planning", started)
+        if using_cloud:
+            if cloud_recovery:
+                return []
             return self._plan_step_actions(
                 goal, step_idx, obs, context, original_system_prompt, callback, local_fallback=True
             )
-        finally:
-            context.record("planning", started)
         if not actions and not cloud_recovery and not local_fallback and self._use_cloud_vision(
             obs, context, recovery=True
         ):

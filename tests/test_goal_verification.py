@@ -12,7 +12,7 @@ from core.agent.react_loop import ReActEngine, _Observation, _RunContext
 from core.agent.scenario_store import ScenarioStore
 from core.agent.step_verifier import StateSnapshot, VerificationResult
 from core.agent.tool_registry import ToolExecutionResult, ToolRegistry
-from core.brain.llm_client import PlannerUnavailableError
+from core.brain.llm_client import LocalLLMClient, PlannerUnavailableError, RejectedPlanError
 from core.vision.monitor_manager import MonitorInfo
 from core.vision.screen_capture import ScreenFrame
 
@@ -505,3 +505,22 @@ def test_hybrid_complex_text_routing_and_local_fallback(reason: str) -> None:
     cloud.plan_actions.side_effect = PlannerUnavailableError("offline")
     assert engine._plan_step_actions("Задача", step, obs, context, "private memory", None)
     assert local.plan_actions.call_args.kwargs["system_prompt"] == "private memory"
+
+
+def test_hybrid_rejected_cloud_tool_does_not_retry_locally() -> None:
+    local = MagicMock()
+    cloud = LocalLLMClient(dialect="openrouter", api_key="fixture")
+    verifier = MagicMock()
+    verifier.foreground_id.return_value = 11
+    monitor = MagicMock()
+    monitor.is_interrupted.return_value = False
+    engine = ReActEngine(local, MagicMock(), step_verifier=verifier, failsafe_monitor=monitor,
+                         cloud_text_client=cloud)
+    obs = _Observation(MonitorInfo(1, 0, 0, 100, 100), "Окно", "", foreground_id=11)
+    context = _RunContext(time.monotonic() + 5, 10)
+    calls = [{"function": {"name": "run_command", "arguments": '{"command":"Get-Date"}'}}]
+    payload = {"choices": [{"message": {"tool_calls": calls}}]}
+    with patch.object(cloud, "_completion_json", return_value=payload):
+        with pytest.raises(RejectedPlanError):
+            engine._plan_step_actions("Задача", 6, obs, context, "память", None)
+    local.plan_actions.assert_not_called()

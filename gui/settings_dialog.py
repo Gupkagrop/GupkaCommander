@@ -559,10 +559,13 @@ class SettingsDialog(QDialog):
         self.cloud_images_cb = QCheckBox("Разрешить передачу снимков экрана в OpenRouter", card)
         self.cloud_images_cb.setChecked(llm_cfg.get("openrouter_supports_images") is True)
         source_form.addRow("", self.cloud_images_cb)
+        self.hybrid_text_cb = QCheckBox("Передавать сложные текстовые шаги в OpenRouter", card)
+        self.hybrid_text_cb.setChecked(llm_cfg.get("hybrid_cloud_text") is True)
+        source_form.addRow("", self.hybrid_text_cb)
         cloud_hint = QLabel(
             "OpenRouter получает текст задачи и данные интерфейса. "
-            "В комбинированном режиме данные выбранного окна и снимок передаются "
-            "только для зрительных шагов. "
+            "В комбинированном режиме разрешения для текста и снимков независимы. "
+            "Перед отправкой выбранного файла появится запрос подтверждения. "
             "Ключ OPENROUTER_API_KEY задаётся в окружении или .env каталога данных.",
             card,
         )
@@ -601,6 +604,7 @@ class SettingsDialog(QDialog):
             cloud = source in {"openrouter", "hybrid"}
             self.cloud_model_input.setEnabled(cloud)
             self.cloud_images_cb.setEnabled(cloud)
+            self.hybrid_text_cb.setEnabled(hybrid)
             self.llm_autostart_cb.setEnabled(bundled)
 
         self.llm_source_combo.currentIndexChanged.connect(update_source)
@@ -693,6 +697,7 @@ class SettingsDialog(QDialog):
         llm_cfg["model"] = self.llm_model_input.text().strip()
         llm_cfg["supports_images"] = self.llm_images_cb.isChecked()
         llm_cfg["openrouter_model"] = self.cloud_model_input.text().strip()
+        llm_cfg["hybrid_cloud_text"] = self.hybrid_text_cb.isChecked()
         llm_cfg["openrouter_supports_images"] = self.cloud_images_cb.isChecked()
         parse_local_model_settings(self._data)
         llm_cfg["jev_routing"] = self.jev_routing_cb.isChecked()

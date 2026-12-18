@@ -40,6 +40,12 @@ from core.agent.step_verifier import StepVerifier
 from core.agent.task_pause import TaskPause
 from core.agent.tool_registry import ToolRegistry
 from core.app_finder import AppFinder, AppInfo
+from core.brain.attachments import (
+    Attachment,
+    AttachmentError,
+    load_attachment,
+    openrouter_supports_attachment,
+)
 from core.brain.llama_manager import LlamaServerManager
 from core.brain.llm_client import (
     DEFAULT_CHAT_SYSTEM_PROMPT,
@@ -256,6 +262,7 @@ class GupkaCommanderApp(QObject):
             )
         else:
             self.llm_client, self._model_source = llm_client, "bundled"
+        self._file_cloud, self._cloud_text_client = self._hybrid_clients()
         self.vision_agent = vision_agent or VisionAgent()
         self.uia_manager = uia_manager or UIAutomationManager()
         self.failsafe_monitor = failsafe_monitor or get_failsafe_monitor()
@@ -381,6 +388,7 @@ class GupkaCommanderApp(QObject):
                 checkpoint_store=self._checkpoint_store,
                 include_memory_context=self._model_source != "openrouter",
                 cloud_vision_client=self._cloud_vision_client,
+                cloud_text_client=self._cloud_text_client,
             )
         except Exception as exc:
             logger.warning("Не удалось инициализировать ReActEngine: %s", exc)
@@ -432,6 +440,24 @@ class GupkaCommanderApp(QObject):
             )
             return client, "openrouter", None
         return LocalLLMClient(router=router), "bundled", None
+
+    def _hybrid_clients(self) -> tuple[LocalLLMClient | None, LocalLLMClient | None]:
+        """Вложения требуют разового согласия, текстовые шаги — разрешения профиля."""
+        if self._model_source not in {"hybrid", "hybrid_bundled"}:
+            return None, None
+        try:
+            path = get_config_path("settings.json")
+            settings = parse_local_model_settings(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            return None, None
+        key = self._openrouter_key()
+        if not key or settings.source != "hybrid":
+            return None, None
+        cloud = self._cloud_vision_client or LocalLLMClient(
+            model_name=settings.cloud_model, dialect="openrouter", api_key=key,
+            supports_images=False,
+        )
+        return cloud, cloud if settings.hybrid_cloud_text else None
 
     @staticmethod
     def _openrouter_key() -> str:
@@ -525,6 +551,8 @@ class GupkaCommanderApp(QObject):
 
         # SpotlightBar -> Выполнение команд и быстрые действия панели
         self.spotlight_bar.command_submitted.connect(self._handle_submitted_command)
+        if hasattr(self.spotlight_bar, "attachment_submitted"):
+            self.spotlight_bar.attachment_submitted.connect(self._submit_attachment)
         if hasattr(self.spotlight_bar, "abort_requested"):
             self.spotlight_bar.abort_requested.connect(self._on_agent_abort_requested)
         if hasattr(self.spotlight_bar, "pause_toggled_requested"):
@@ -883,8 +911,45 @@ class GupkaCommanderApp(QObject):
             return
         self.execute_command(text)
 
+    def _submit_attachment(self, text: str, path: str) -> None:
+        """Чтение файла, проверку модели и запрос выполняет фоновый поток."""
+        self.execute_command_async(text, attachment_path=Path(path))
+
+    def _answer_attachment(self, text: str, path: Path) -> str:
+        """Отвечает на вопрос о файле без запуска команд из его содержимого."""
+        try:
+            attachment = load_attachment(path)
+        except AttachmentError as exc:
+            return str(exc)
+        client = self.llm_client
+        if client.dialect != "openrouter" and not client.accepts_local_attachment(attachment):
+            if self._file_cloud is None:
+                return "Модель не принимает этот файл. Проверьте формат, режим и ключ OpenRouter."
+            client = self._file_cloud
+        if client.dialect == "openrouter":
+            if not client.has_cloud_key:
+                return "Для отправки файла укажите ключ OpenRouter."
+            self.failsafe_monitor.check_abort()
+            supported = openrouter_supports_attachment(client.model_name, attachment)
+            if supported is None:
+                return "Не удалось проверить форматы модели OpenRouter. Файл остался на ПК."
+            if not supported:
+                return "Модель OpenRouter не поддерживает этот формат. Файл остался на ПК."
+            self.failsafe_monitor.check_abort()
+            target = ConsentTarget(
+                "Отправить файл", f"{path} → OpenRouter ({client.model_name})",
+                f"Передать вопрос и файл целиком ({len(attachment.data)} байт) внешней модели?",
+                (client.model_name, attachment, text),
+            )
+            grant = request_consent(target, self._consent_dialog.confirm)
+            if not grant or not grant.consume(target, self.failsafe_monitor.is_interrupted()):
+                return "Отправка отменена. Файл остался на ПК."
+        self.failsafe_monitor.check_abort()
+        return self._stream_cognitive_response(text, attachment=attachment, client=client)
+
     def execute_command_async(
-        self, text: str, trace: TaskTrace | None = None, *, scenario: Scenario | None = None
+        self, text: str, trace: TaskTrace | None = None, *, scenario: Scenario | None = None,
+        attachment_path: Path | None = None,
     ) -> bool:
         """Запускает выполнение команды в фоновом QThread без блокировки GUI.
 
@@ -915,7 +980,9 @@ class GupkaCommanderApp(QObject):
                 self.spotlight_bar.restore_target_focus()
         trace.mark("accepted")
         worker = CommandWorker(
-            lambda command: self.execute_command(command, trace, scenario=scenario),
+            lambda command: self.execute_command(
+                command, trace, scenario=scenario, attachment_path=attachment_path
+            ),
             clean_text,
             parent=self,
         )
@@ -943,7 +1010,8 @@ class GupkaCommanderApp(QObject):
         self.execute_command(clean_text)
 
     def execute_command(
-        self, text: str, trace: TaskTrace | None = None, *, scenario: Scenario | None = None
+        self, text: str, trace: TaskTrace | None = None, *, scenario: Scenario | None = None,
+        attachment_path: Path | None = None,
     ) -> str:
         """
         Основной цикл исполнения команды пользователя.
@@ -1007,7 +1075,10 @@ class GupkaCommanderApp(QObject):
                 logger.debug("Ошибка сброса FailSafe: %s", exc)
 
             route = self.intent_router.route(clean_text)
-            self._compact_task = scenario is None and route.tier == ExecutionTier.FAST_PATH
+            self._compact_task = (
+                scenario is None and attachment_path is None
+                and route.tier == ExecutionTier.FAST_PATH
+            )
             # Добавляем сообщение пользователя в историю
             self._emit_chat_message("user", clean_text, status="done")
             self._emit_clear_input()
@@ -1031,11 +1102,14 @@ class GupkaCommanderApp(QObject):
                 lease = self.model_lifecycle.reserve() if self.model_lifecycle else nullcontext()
                 with lease:
                     self.failsafe_monitor.check_abort()
-                    response_text = (
-                        self._handle_autonomous_agent(scenario.goal, scenario_hints=scenario.hints)
-                        if scenario is not None
-                        else self._dispatch_command(clean_text, route=route)
-                    )
+                    if attachment_path is not None:
+                        response_text = self._answer_attachment(clean_text, attachment_path)
+                    elif scenario is not None:
+                        response_text = self._handle_autonomous_agent(
+                            scenario.goal, scenario_hints=scenario.hints
+                        )
+                    else:
+                        response_text = self._dispatch_command(clean_text, route=route)
                     self.failsafe_monitor.check_abort()
             except InterruptedError:
                 logger.warning("Исполнение команды прервано пользователем (FailSafe).")
@@ -1873,9 +1947,11 @@ class GupkaCommanderApp(QObject):
         self.voice_bridge.stream_card_finished.emit(status)
 
     def _stream_cognitive_response(
-        self, text: str, history: list[dict[str, str]] | None = None
+        self, text: str, history: list[dict[str, str]] | None = None,
+        *, attachment: Attachment | None = None, client: LocalLLMClient | None = None,
     ) -> str:
         """Потоковая генерация ответа через LLM с озвучиванием и неблокирующей живой печатью."""
+        client = client or self.llm_client
         has_drawer = self._has_stream_drawer()
         if has_drawer:
             if self._task_trace and self._is_gui_thread():
@@ -1925,23 +2001,25 @@ class GupkaCommanderApp(QObject):
         try:
             raw_ctx = (
                 ""
-                if self._model_source == "openrouter"
+                if attachment is not None or self._model_source == "openrouter"
                 else self.memory_manager.format_system_prompt_context()
             )
             memory_ctx = raw_ctx if isinstance(raw_ctx, str) else ""
             stream_kwargs: dict[str, Any] = {}
-            if history and self._accepts_kwarg(self.llm_client.generate_response_stream, "history"):
+            if attachment is not None:
+                stream_kwargs["attachment"] = attachment
+            if history and self._accepts_kwarg(client.generate_response_stream, "history"):
                 stream_kwargs["history"] = history
             if memory_ctx:
                 sys_prompt = f"{DEFAULT_CHAT_SYSTEM_PROMPT}\n\n{memory_ctx}"
-                if self._accepts_kwarg(self.llm_client.generate_response_stream, "system_prompt"):
+                if self._accepts_kwarg(client.generate_response_stream, "system_prompt"):
                     stream_kwargs["system_prompt"] = sys_prompt
             if (
                 "cancelled"
-                in inspect.signature(self.llm_client.generate_response_stream).parameters
+                in inspect.signature(client.generate_response_stream).parameters
             ):
                 stream_kwargs["cancelled"] = self.failsafe_monitor.is_interrupted
-            stream_gen = self.llm_client.generate_response_stream(text, **stream_kwargs)
+            stream_gen = client.generate_response_stream(text, **stream_kwargs)
 
             for chunk in stream_gen:
                 if self.failsafe_monitor.is_interrupted():
@@ -1974,10 +2052,12 @@ class GupkaCommanderApp(QObject):
                 sentence_queue.put(tail)
 
             full_text = "".join(tokens).strip()
+            if not full_text and attachment is not None:
+                return "Не удалось получить ответ модели по вложению."
             if not full_text and self._model_source == "openrouter":
                 return self._external_model_unavailable()
             if not full_text:
-                fb_engine = getattr(self.llm_client, "fallback_engine", None)
+                fb_engine = getattr(client, "fallback_engine", None)
                 if fb_engine is not None and hasattr(fb_engine, "respond"):
                     fb_reply = fb_engine.respond(text)
                     if isinstance(fb_reply, str) and fb_reply.strip():

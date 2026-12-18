@@ -277,11 +277,36 @@ class VectorIconButton(QPushButton):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         if self._kind == "mic":
             self._paint_mic(painter)
+        elif self._kind in {"attach", "detach"}:
+            self._paint_attachment(painter)
         elif self._kind == "drawer":
             self._paint_chevron(painter)
         elif self._kind == "settings":
             self._paint_settings(painter)
         painter.end()
+
+    def _paint_attachment(self, painter: QPainter) -> None:
+        """Рисует скрепку или крестик в цветах текущей темы."""
+        color = self._tokens.text if self._hovered else self._tokens.text_secondary
+        pen = QPen(QColor(color), 1.7)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        if self._kind == "detach":
+            painter.drawLine(11, 11, 21, 21)
+            painter.drawLine(11, 21, 21, 11)
+            return
+        painter.translate(16, 16)
+        painter.rotate(40)
+        path = QPainterPath()
+        path.moveTo(-5, -4)
+        path.lineTo(-5, 4)
+        path.cubicTo(-5, 11, 5, 11, 5, 4)
+        path.lineTo(5, -6)
+        path.cubicTo(5, -10.5, -1.7, -10.5, -1.7, -6)
+        path.lineTo(-1.7, 4)
+        path.cubicTo(-1.7, 6.5, 1.7, 6.5, 1.7, 4)
+        path.lineTo(1.7, -4)
+        painter.drawPath(path)
 
     def _paint_mic(self, painter: QPainter) -> None:
         """Рисует векторный микрофон и перечёркивание в состоянии mute."""
@@ -721,13 +746,15 @@ class SpotlightBar(QWidget):
         self._search_input.returnPressed.connect(self._on_enter_pressed)
         self._input_row_layout.addWidget(self._search_input, stretch=1)
 
-        self._attachment_button = QPushButton("📎", input_row)
+        self._attachment_button = VectorIconButton("attach", input_row, tokens=tokens)
+        self._attachment_button.setObjectName("actionIconBtn")
         self._attachment_button.setAccessibleName("Выбрать вложение")
         self._attachment_button.setToolTip("Выбрать файл для вопроса")
         self._attachment_button.clicked.connect(self._choose_attachment)
         self._input_row_layout.addWidget(self._attachment_button)
 
-        self._attachment_remove = QPushButton("×", input_row)
+        self._attachment_remove = VectorIconButton("detach", input_row, tokens=tokens)
+        self._attachment_remove.setObjectName("actionIconBtn")
         self._attachment_remove.setAccessibleName("Удалить вложение")
         self._attachment_remove.setToolTip("Удалить вложение")
         self._attachment_remove.clicked.connect(self._clear_attachment)
@@ -853,6 +880,8 @@ class SpotlightBar(QWidget):
         self._context_chip_bar.set_tokens(tokens)
         self._agent_mini_bar.set_tokens(tokens)
         self._chat_drawer.apply_theme(tokens)
+        self._attachment_button.set_tokens(tokens)
+        self._attachment_remove.set_tokens(tokens)
         self._mic_btn.set_tokens(tokens)
         self._toggle_drawer_btn.set_tokens(tokens)
         self._settings_btn.set_tokens(tokens)
@@ -936,6 +965,7 @@ class SpotlightBar(QWidget):
             self._attachment_path = path
             self._attachment_button.setToolTip(f"Вложение: {Path(path).name}")
             self._attachment_remove.show()
+            self._search_input.setFocus()
 
     def _clear_attachment(self) -> None:
         """Убирает файл из следующего вопроса."""

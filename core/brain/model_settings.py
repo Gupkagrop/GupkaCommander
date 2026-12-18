@@ -15,6 +15,7 @@ class LocalModelSettings:
     cloud_model: str = ""
     cloud_supports_images: bool = False
     hybrid_local_source: str = "ollama"
+    hybrid_cloud_text: bool = False
 
 
 def parse_local_model_settings(settings: object) -> LocalModelSettings:
@@ -65,4 +66,5 @@ def parse_local_model_settings(settings: object) -> LocalModelSettings:
         source, url, model, llm.get("supports_images") is True,
         cloud_model, llm.get("openrouter_supports_images") is True,
         hybrid_local_source if source == "hybrid" else "ollama",
+        source == "hybrid" and llm.get("hybrid_cloud_text") is True,
     )

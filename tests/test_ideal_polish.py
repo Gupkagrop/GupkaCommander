@@ -305,6 +305,8 @@ class TestSettingsDialogGUI:
         dlg.llm_source_combo.setCurrentIndex(dlg.llm_source_combo.findData("hybrid"))
         dlg.hybrid_local_combo.setCurrentIndex(dlg.hybrid_local_combo.findData("bundled"))
         dlg.cloud_model_input.setText("vendor/model")
+        assert not dlg.hybrid_text_cb.isChecked()
+        dlg.hybrid_text_cb.setChecked(True)
         assert not dlg.llm_model_input.isEnabled()
         assert dlg.llm_autostart_cb.isEnabled()
         saved = dlg.save_settings()["models"]["llm"]
@@ -312,6 +314,8 @@ class TestSettingsDialogGUI:
         dlg.close()
         restored = SettingsDialog(settings_path=settings_path, dep_manager=dep_mgr)
         assert restored.hybrid_local_combo.currentData() == "bundled"
+        assert restored.hybrid_text_cb.isChecked()
+        assert not restored.cloud_images_cb.isChecked()
         assert not restored.llm_api_input.isEnabled()
         restored.hybrid_local_combo.setCurrentIndex(restored.hybrid_local_combo.findData("ollama"))
         assert restored.llm_model_input.isEnabled()

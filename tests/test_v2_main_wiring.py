@@ -1414,3 +1414,80 @@ def test_startup_never_offers_pending_or_stale_checkpoint(
         assert not app.spotlight_bar._quick_result.isVisible()
     finally:
         app.shutdown()
+
+
+@pytest.mark.parametrize(
+    "support,approve", [(None, True), (False, True), (True, False), (True, True)]
+)
+def test_hybrid_audio_requires_consent_and_pins_content(
+    qapp: QApplication,
+    tmp_path: Path,
+    support: bool | None,
+    approve: bool,
+) -> None:
+    app, _, _, _, memory = _build_app(qapp, tmp_path)
+    app.llm_client = LocalLLMClient(dialect="ollama", model_name="local")
+    cloud = LocalLLMClient(dialect="openrouter", model_name="provider/audio", api_key="fixture")
+    app._file_cloud = cloud
+    app._model_source = "hybrid"
+    path = tmp_path / "sample.wav"
+    path.write_bytes(b"abc")
+
+    def decide(target: ConsentTarget, deadline: float) -> bool:
+        assert str(path) in target.target and "provider/audio" in target.target
+        path.write_bytes(b"changed")
+        return approve
+
+    try:
+        with (
+            patch("main.openrouter_supports_attachment", return_value=support),
+            patch.object(app._consent_dialog, "confirm", side_effect=decide) as confirm,
+            patch.object(cloud, "_completion_stream", return_value=iter(["Готово"])) as post,
+            patch.object(app, "_dispatch_command") as dispatch,
+            patch.object(memory, "format_system_prompt_context") as context,
+        ):
+            response = app.execute_command("Открой Блокнот", attachment_path=path)
+            dispatch.assert_not_called()
+            context.assert_not_called()
+            assert confirm.call_count == int(support is True)
+            if not (support and approve):
+                post.assert_not_called()
+                assert "остался на ПК" in response
+                return
+            assert response == "Готово"
+            post.assert_called_once()
+            payload = post.call_args.args[1]
+            assert len(payload["messages"]) == 2
+            assert str(tmp_path) not in str(payload)
+            assert payload["messages"][1]["content"] == [
+                {"type": "text", "text": "Открой Блокнот"},
+                {"type": "input_audio", "input_audio": {"data": "YWJj", "format": "wav"}},
+            ]
+    finally:
+        app.shutdown()
+
+
+def test_hybrid_local_file_never_uses_cloud_or_fake_fallback(
+    qapp: QApplication,
+    tmp_path: Path,
+) -> None:
+    app, _, _, _, _ = _build_app(qapp, tmp_path)
+    app.llm_client = LocalLLMClient(dialect="ollama", model_name="local")
+    app._file_cloud = MagicMock()
+    app._model_source = "hybrid"
+    path = tmp_path / "sample.txt"
+    path.write_text("Данные из файла", encoding="utf-8")
+    try:
+        with (
+            patch("main.openrouter_supports_attachment") as catalog,
+            patch.object(app.llm_client, "_completion_stream", return_value=iter([])) as post,
+            patch.object(app.llm_client, "_fallback_stream") as fallback,
+        ):
+            response = app.execute_command("Привет", attachment_path=path)
+            assert "Не удалось получить ответ по вложению" in response
+            assert "Данные из файла" in post.call_args.args[1]["messages"][1]["content"]
+            fallback.assert_not_called()
+            catalog.assert_not_called()
+            app._file_cloud.generate_response_stream.assert_not_called()
+    finally:
+        app.shutdown()
